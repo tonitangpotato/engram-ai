@@ -404,16 +404,16 @@ mod tests {
     #[test]
     fn draft_entity_from_mention_carries_seed_alias() {
         let mention = ExtractedEntity {
-            name: "Potato".into(),
-            normalized: "potato".into(),
+            name: "Alice".into(),
+            normalized: "alice".into(),
             entity_type: V02EntityType::Person,
         };
         let now = Utc::now();
         let draft = draft_entity_from_mention(&mention, now, None);
 
-        assert_eq!(draft.canonical_name, "Potato");
+        assert_eq!(draft.canonical_name, "Alice");
         assert_eq!(draft.kind, EntityKind::Person);
-        assert_eq!(draft.aliases, vec!["potato".to_string()]);
+        assert_eq!(draft.aliases, vec!["alice".to_string()]);
         assert_eq!(draft.subtype_hint, None);
         assert_eq!(draft.first_seen, now);
         assert_eq!(draft.last_seen, now);

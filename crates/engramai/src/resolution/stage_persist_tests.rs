@@ -403,6 +403,77 @@ fn build_delta_edge_update_emits_new_edge_and_invalidation_chain() {
     );
 }
 
+/// ISS-236 regression: two `Update` decisions in ONE delta superseding the
+/// SAME prior edge (dense ingest — two triples updating one existing
+/// relation) must produce a delta that passes `validate_references`.
+/// Pre-fix, both Updates pushed an `EdgeInvalidation` for the same
+/// `edge_id`, tripping the duplicate-invariant and dropping the WHOLE
+/// delta (the pipeline job died, the memory's graph increment was lost).
+/// Post-fix: first invalidation wins, both new edge rows still emitted.
+#[test]
+fn build_delta_two_updates_same_prior_edge_dedups_invalidation() {
+    let ctx = fixture_ctx("mem-iss236");
+    let subj = Uuid::new_v4();
+    let beta = Uuid::new_v4();
+    let gamma = Uuid::new_v4();
+    let prior = fixture_prior_edge(
+        Predicate::Canonical(CanonicalPredicate::WorksAt),
+        EdgeEnd::Entity { id: Uuid::new_v4() },
+        0.85,
+    );
+    let prior_id = prior.id;
+
+    let er1 = EdgeResolution {
+        draft_index: 0,
+        draft: fixture_edge_draft(
+            "Alice",
+            Predicate::Canonical(CanonicalPredicate::WorksAt),
+            DraftEdgeEnd::EntityName("Beta".into()),
+            0.9,
+        ),
+        decision: EdgeDecision::Update {
+            supersedes: prior_id,
+        },
+        subject_id: subj,
+        object: EdgeEnd::Entity { id: beta },
+    };
+    let er2 = EdgeResolution {
+        draft_index: 1,
+        draft: fixture_edge_draft(
+            "Alice",
+            Predicate::Canonical(CanonicalPredicate::WorksAt),
+            DraftEdgeEnd::EntityName("Gamma".into()),
+            0.8,
+        ),
+        decision: EdgeDecision::Update {
+            supersedes: prior_id, // SAME prior edge as er1
+        },
+        subject_id: subj,
+        object: EdgeEnd::Entity { id: gamma },
+    };
+
+    let delta = build_delta(&ctx, &[], &[er1, er2]);
+
+    // Both new edge rows survive.
+    assert_eq!(delta.edges.len(), 2, "both Updates emit their new edge");
+    // Exactly ONE invalidation for the shared prior edge — first wins.
+    assert_eq!(
+        delta.edges_to_invalidate.len(),
+        1,
+        "duplicate invalidation must be deduped at insertion"
+    );
+    assert_eq!(delta.edges_to_invalidate[0].edge_id, prior_id);
+    assert_eq!(
+        delta.edges_to_invalidate[0].superseded_by,
+        Some(delta.edges[0].id),
+        "first Update's new edge wins the superseded_by pointer"
+    );
+    // The whole point: the delta passes the validator that used to reject it.
+    delta
+        .validate_references()
+        .expect("ISS-236: deduped delta must pass validate_references");
+}
+
 #[test]
 fn build_delta_edge_none_emits_nothing() {
     let ctx = fixture_ctx("mem-edge-3");

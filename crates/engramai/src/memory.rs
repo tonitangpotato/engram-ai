@@ -66,8 +66,79 @@ pub fn is_insight(record: &MemoryRecord) -> bool {
 /// toggle it via the environment without reconstructing `Memory`.
 fn window_preserve_enabled() -> bool {
     std::env::var("ENGRAM_WINDOW_PRESERVE")
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
         .unwrap_or(true)
+}
+
+/// ISS-239: write-time dedup temporal guard — pure decision function.
+///
+/// Dedup exists to collapse RE-STATEMENTS of one fact, not RE-OCCURRENCES
+/// of a similar event. When the guard window is configured and BOTH the
+/// incoming and the existing memory carry an event time (`occurred_at`)
+/// that differ by MORE than `window_hours`, the incoming memory is a
+/// distinct instance (bought ANOTHER Prius, visited France AGAIN) and
+/// must be stored, not merged — merging destroys the second date and
+/// makes count questions systematically undercount by one (10/12
+/// fair-full-set count failures were undercount-by-exactly-1).
+///
+/// Returns `true` when the merge must be BLOCKED. Missing window config
+/// or missing `occurred_at` on either side ⇒ `false` (legacy behavior).
+fn dedup_temporal_guard_blocks(
+    window_hours: Option<i64>,
+    incoming_at: Option<chrono::DateTime<Utc>>,
+    existing_at: Option<chrono::DateTime<Utc>>,
+) -> bool {
+    match (window_hours, incoming_at, existing_at) {
+        (Some(window), Some(incoming), Some(existing)) => {
+            (incoming - existing).num_hours().abs() > window
+        }
+        _ => false,
+    }
+}
+
+/// ISS-238 enumeration-member guard predicate.
+///
+/// The extractor splits an explicit list ("played Overwatch and Apex
+/// Legends") into per-item memories that share a single frame and differ
+/// only by the enumerated entity, so they are >0.95 embedding-similar and
+/// dedup would collapse them — dropping a member and re-introducing the
+/// ISS-235 undercount at storage. Each split fact is tagged with a shared
+/// `enumeration_group` id; this predicate reads that tag off the incoming
+/// and the candidate memory and BLOCKS the merge when both carry the SAME
+/// group id.
+///
+/// Returns `true` when the merge must be BLOCKED. Guard disabled, tag
+/// absent on either side, or different group ids ⇒ `false` (legacy merge).
+///
+/// The tag lives at `user.enumeration_group` in the metadata blob (it
+/// rides `user_metadata` end-to-end, no schema change).
+fn dedup_enumeration_guard_blocks(
+    enabled: bool,
+    incoming_group: Option<&str>,
+    existing_group: Option<&str>,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    match (incoming_group, existing_group) {
+        (Some(a), Some(b)) => !a.is_empty() && a == b,
+        _ => false,
+    }
+}
+
+/// Extract the ISS-238 enumeration group id from a metadata blob, if
+/// present at `user.enumeration_group`.
+fn enumeration_group_of(metadata: Option<&serde_json::Value>) -> Option<String> {
+    metadata?
+        .get("user")?
+        .get("enumeration_group")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Placeholder sink used only long enough for `Memory::new*`
@@ -211,6 +282,33 @@ pub struct Memory {
     ///   workers that share the same `Arc` via the resolution pipeline.
     graph_store:
         Option<std::sync::Arc<std::sync::Mutex<crate::graph::store::SqliteGraphStore<'static>>>>,
+}
+
+
+/// Score multiplier from a memory's (normalized) type profile × the query
+/// intent's type affinity — the max over types. `enabled = false` returns
+/// exactly 1.0 so ranking is by the fused relevance score alone
+/// (`MemoryConfig::type_affinity_enabled`).
+pub(crate) fn type_affinity_multiplier(
+    enabled: bool,
+    type_weights: &crate::type_weights::TypeWeights,
+    affinity: &crate::query_classifier::TypeAffinity,
+) -> f64 {
+    if !enabled {
+        return 1.0;
+    }
+    [
+        type_weights.factual * affinity.factual,
+        type_weights.episodic * affinity.episodic,
+        type_weights.relational * affinity.relational,
+        type_weights.emotional * affinity.emotional,
+        type_weights.procedural * affinity.procedural,
+        type_weights.opinion * affinity.opinion,
+        type_weights.causal * affinity.causal,
+    ]
+    .iter()
+    .cloned()
+    .fold(f64::NEG_INFINITY, f64::max)
 }
 
 impl Memory {
@@ -1371,7 +1469,8 @@ impl Memory {
         config: Option<MemoryConfig>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let config = config.unwrap_or_default();
-        let storage = Storage::with_unified_substrate(path, config.unified_substrate)?;
+        let mut storage = Storage::with_unified_substrate(path, config.unified_substrate)?;
+        storage.set_active_embedding_model(Some(&config.embedding.model_id()));
         let created_at = Utc::now();
 
         // Create embedding provider (optional - check if Ollama is available)
@@ -1435,6 +1534,45 @@ impl Memory {
         Ok(mem)
     }
 
+    /// Open (or create) a memory store at `path` with default configuration
+    /// (ease-of-use core, GOAL-1). Ergonomic equivalent of
+    /// `Memory::new(path, None)` that accepts any path-like type.
+    pub fn open<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let p = path.as_ref().to_str().ok_or("non-utf8 db path")?;
+        Self::new(p, None)
+    }
+
+    /// Open a memory store AND auto-configure an extractor + embedder by
+    /// probing the environment (ease-of-use core, GOAL-1/GOAL-4).
+    ///
+    /// Resolution: `ENGRAM_EXTRACTOR` env → local Ollama probe (300 ms) →
+    /// graceful degrade (verbatim store). Embeddings are probed inside
+    /// [`Memory::new`] already; `ENGRAM_EMBEDDER` overrides the model.
+    ///
+    /// **Never hard-fails** for a missing extractor/embedder — the worst case
+    /// is a fully-degraded but working store. One-time setup notes are printed
+    /// to stderr.
+    pub fn auto<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let resolved = crate::auto_config::resolve_auto_config();
+        let mut cfg = MemoryConfig::default();
+        if let Some(emb) = resolved.embedding_override {
+            cfg.embedding = emb;
+        }
+        let p = path.as_ref().to_str().ok_or("non-utf8 db path")?;
+        let mut mem = Self::new(p, Some(cfg))?;
+        if let Some(ex) = resolved.extractor {
+            mem.set_extractor(ex);
+        }
+        for note in resolved.notes {
+            eprintln!("{note}");
+        }
+        Ok(mem)
+    }
+
     /// Initialize Engram memory system requiring embeddings.
     ///
     /// Returns an error if Ollama is not available. Use this when embedding
@@ -1449,7 +1587,8 @@ impl Memory {
         config: Option<MemoryConfig>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let config = config.unwrap_or_default();
-        let storage = Storage::with_unified_substrate(path, config.unified_substrate)?;
+        let mut storage = Storage::with_unified_substrate(path, config.unified_substrate)?;
+        storage.set_active_embedding_model(Some(&config.embedding.model_id()));
         let created_at = Utc::now();
 
         // Create embedding provider and validate Ollama is available
@@ -1516,7 +1655,8 @@ impl Memory {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut config = config.unwrap_or_default();
         config.embedding = embedding_config;
-        let storage = Storage::with_unified_substrate(path, config.unified_substrate)?;
+        let mut storage = Storage::with_unified_substrate(path, config.unified_substrate)?;
+        storage.set_active_embedding_model(Some(&config.embedding.model_id()));
         let created_at = Utc::now();
 
         // Create embedding provider (optional - check if Ollama is available)
@@ -1589,7 +1729,8 @@ impl Memory {
         config: Option<MemoryConfig>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let config = config.unwrap_or_default();
-        let storage = Storage::with_unified_substrate(path, config.unified_substrate)?;
+        let mut storage = Storage::with_unified_substrate(path, config.unified_substrate)?;
+        storage.set_active_embedding_model(Some(&config.embedding.model_id()));
         let created_at = Utc::now();
 
         // Create Empathy Bus using storage's connection
@@ -1734,7 +1875,32 @@ impl Memory {
     pub fn interoceptive_hub(&self) -> &crate::interoceptive::InteroceptiveHub {
         &self.interoceptive_hub
     }
-
+    /// ISS-245 — read-only access to the separation decider config for the
+    /// retrieval layer (Stage C.5b lives in a different module).
+    pub fn separation_enabled(&self) -> bool {
+        self.config.separation_enabled
+    }
+    /// ISS-245 — separation integration-window boundary (days).
+    pub fn separation_theta_days(&self) -> i64 {
+        self.config.separation_theta_days
+    }
+    /// ISS-245 — enable/disable the separation decider at runtime (bench /
+    /// probe / A/B harness knob). Affects both the producer (edge writing
+    /// at the reconcile veto site) and the consumers (Hebbian veto, rerank
+    /// demotion). Query-level `separation_override` still wins per-query.
+    pub fn set_separation_enabled(&mut self, enabled: bool) {
+        self.config.separation_enabled = enabled;
+    }
+    /// ISS-245 — set the separation integration-window boundary (days).
+    pub fn set_separation_theta_days(&mut self, days: i64) {
+        self.config.separation_theta_days = days;
+    }
+    /// ISS-238 — enable/disable the event-identity dedup gate at runtime.
+    /// Required for the ISS-245 producer: sibling edges are only written
+    /// when the veto that identifies them is armed.
+    pub fn set_dedup_event_identity(&mut self, enabled: bool) {
+        self.config.dedup_event_identity = enabled;
+    }
     /// Get a mutable reference to the interoceptive hub.
     pub fn interoceptive_hub_mut(&mut self) -> &mut crate::interoceptive::InteroceptiveHub {
         &mut self.interoceptive_hub
@@ -1939,6 +2105,18 @@ impl Memory {
         &mut self.storage
     }
 
+    /// ISS-252: run `f` with accesses recorded as `source`. Use
+    /// `AccessSource::Background` for recalls a person did not ask for
+    /// (heartbeats, cron jobs, sub-agents): they stay in `access_log` for
+    /// observability but do not raise ACT-R activation. The previous source
+    /// is restored even if `f` returns an error.
+    pub fn with_access_source<T>(&mut self, source: crate::storage::AccessSource, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.storage.set_access_source(source);
+        let out = f(self);
+        self.storage.set_access_source(prev);
+        out
+    }
+
     /// Get the synthesis settings (cloned).
     pub fn synthesis_settings(&self) -> Option<crate::synthesis::types::SynthesisSettings> {
         self.synthesis_settings.clone()
@@ -2069,7 +2247,7 @@ impl Memory {
             }
 
             // Keep the older memory, merge newer into it
-            let (keep_id, donor_id) = {
+            let (keep_id, donor_id, keep_rec, donor_rec) = {
                 let a = self
                     .storage
                     .get(&candidate.id_a)
@@ -2081,14 +2259,47 @@ impl Memory {
                 match (a, b) {
                     (Some(a), Some(b)) => {
                         if a.created_at <= b.created_at {
-                            (candidate.id_a.clone(), candidate.id_b.clone())
+                            (candidate.id_a.clone(), candidate.id_b.clone(), a, b)
                         } else {
-                            (candidate.id_b.clone(), candidate.id_a.clone())
+                            (candidate.id_b.clone(), candidate.id_a.clone(), b, a)
                         }
                     }
                     _ => continue, // one already gone
                 }
             };
+
+            // Event-identity gate (design FINDING-5): reconcile is the
+            // SECOND merge door — without the same gate here, the Jan/Aug
+            // Priuses survive write-time dedup only to be merged during
+            // consolidation. Donor plays the "incoming" role (it is the
+            // memory being folded away), keep plays "existing".
+            if self.config.dedup_event_identity {
+                let donor_sig = crate::event_identity::EventSignature::from_parts(
+                    &donor_rec.content,
+                    donor_rec.occurred_at,
+                );
+                let keep_sig = crate::event_identity::EventSignature::from_parts(
+                    &keep_rec.content,
+                    keep_rec.occurred_at,
+                );
+                if let crate::event_identity::MergeVerdict::Veto(reason) =
+                    crate::event_identity::merge_compatible(&donor_sig, &keep_sig)
+                {
+                    log::info!(
+                        "Reconcile event-identity: NOT merging {} into {} — {:?}",
+                        donor_id,
+                        keep_id,
+                        reason,
+                    );
+                    // ISS-245 sibling edges are written by `separation_scan`
+                    // (decoupled from merge), NOT here — reconcile_apply's
+                    // job is dedup/merge only. Keeping edge-writing out of
+                    // the merge path avoids coupling separation to the
+                    // (FK-fragile, ISS-246) merge+delete sequence.
+                    let _ = reason;
+                    continue;
+                }
+            }
 
             // Get donor content for merge
             let donor_content = self
@@ -2123,6 +2334,13 @@ impl Memory {
             // Merge Hebbian links
             let _ = self.storage.merge_hebbian_links(&donor_id, &keep_id);
 
+            // ISS-246: repoint donor's provenance referrers to keep BEFORE
+            // deleting the donor node — otherwise graph_edges.memory_id
+            // (RESTRICT) / edges.source_memory_id block the delete and the
+            // donor's provenance is lost. Repoint preserves the Factual-plan
+            // memory-seed path (donor's facts now anchor to the survivor).
+            let _ = self.storage.repoint_node_referrers(&donor_id, &keep_id);
+
             // Record provenance
             let _ = self.storage.append_merge_provenance(
                 &keep_id,
@@ -2141,6 +2359,62 @@ impl Memory {
         }
 
         Ok(report)
+    }
+
+    /// ISS-245 — persist sibling `distinct_instance_of` edges WITHOUT
+    /// merging. Takes the candidate pairs from [`Self::reconcile`] (cosine
+    /// > 0.85 similarity proposals — the native "similar" premise), runs the
+    /// event-identity signature on each, and writes a sibling edge for every
+    /// VETO (distinct event instances). Unlike `reconcile_apply`, this does
+    /// NOT call `merge_enriched_into`/`hard_delete_cascade`, so it is immune
+    /// to the ISS-246 merge+delete FK fragility on pipeline-pool graphs.
+    ///
+    /// This is the consolidation-time producer for the separation decider
+    /// (design v2): the sibling verdict is a property of the pair, decided
+    /// where the similarity premise holds, independent of whether dedup
+    /// chooses to merge anything. Returns the number of sibling edges
+    /// written (new rows only; idempotent re-runs return 0). No-op when
+    /// `separation_enabled` is false.
+    pub fn separation_scan(
+        &mut self,
+        candidates: &[ReconcileCandidate],
+    ) -> Result<usize, LifecycleError> {
+        if !self.config.separation_enabled {
+            return Ok(0);
+        }
+        let mut written = 0usize;
+        for candidate in candidates {
+            let a = self.storage.get(&candidate.id_a).map_err(LifecycleError::Storage)?;
+            let b = self.storage.get(&candidate.id_b).map_err(LifecycleError::Storage)?;
+            let (a, b) = match (a, b) {
+                (Some(a), Some(b)) => (a, b),
+                _ => continue, // one already gone
+            };
+            let sig_a = crate::event_identity::EventSignature::from_parts(&a.content, a.occurred_at);
+            let sig_b = crate::event_identity::EventSignature::from_parts(&b.content, b.occurred_at);
+            if let crate::event_identity::MergeVerdict::Veto(reason) =
+                crate::event_identity::merge_compatible(&sig_a, &sig_b)
+            {
+                let day_gap = match (a.occurred_at, b.occurred_at) {
+                    (Some(x), Some(y)) => {
+                        Some((x.date_naive() - y.date_naive()).num_days().abs())
+                    }
+                    _ => None,
+                };
+                match self.storage.insert_distinct_instance_edge(
+                    &candidate.id_a,
+                    &candidate.id_b,
+                    &format!("{reason:?}"),
+                    day_gap,
+                    None,
+                ) {
+                    Ok(true) => written += 1,
+                    Ok(false) => {}
+                    Err(e) => log::warn!("ISS-245 sibling-edge write failed (non-fatal): {e}"),
+                }
+            }
+        }
+        Ok(written)
     }
 
     // === Lifecycle: Decay Detection + Safe Forget (FEAT-003 C5+C6) ===
@@ -2651,6 +2925,31 @@ impl Memory {
                 model,
                 ..Default::default()
             };
+
+            // ENGRAM_KEYCHAIN_TOKEN=1 opt-in: drive the OAuth token from the
+            // macOS keychain (re-read per request) instead of pinning the
+            // constructor-time `ANTHROPIC_AUTH_TOKEN` value. The env var is
+            // still required as a fail-fast that OAuth is configured, but its
+            // *value* is ignored for the actual requests — the keychain entry
+            // is the source of truth. This is what lets a multi-hour ingest
+            // (e.g. full 10-conversation LoCoMo, ~5882 episodes, >1h) survive
+            // OAuth token rotation; `StaticToken` 401s once the pinned token
+            // expires (~56min). Off by default to preserve the API-key path,
+            // non-macOS hosts, and tokens not stored in the Claude Code
+            // keychain.
+            if std::env::var("ENGRAM_KEYCHAIN_TOKEN").as_deref() == Ok("1") {
+                let provider: Box<dyn crate::extractor::TokenProvider> =
+                    Box::new(crate::anthropic_client::KeychainTokenProvider::claude_code());
+                self.extractor = Some(Box::new(AnthropicExtractor::with_token_provider(
+                    provider, true, config,
+                )));
+                log::info!(
+                    "Extractor: Anthropic (OAuth) via KeychainTokenProvider \
+                     (ENGRAM_KEYCHAIN_TOKEN=1, per-request refresh)"
+                );
+                return;
+            }
+
             self.extractor = Some(Box::new(AnthropicExtractor::with_config(
                 &token, true, config,
             )));
@@ -3008,6 +3307,78 @@ impl Memory {
 
         // Step 2: Dedup check — entity Jaccard + embedding similarity
         if self.config.dedup_enabled {
+            // Merge gate. Similarity PROPOSES a merge; this closure can
+            // VETO it. Two modes:
+            //
+            // - event-identity (root fix, `dedup_event_identity=true`):
+            //   ONE criterion — the event signature (proper-noun tokens /
+            //   event day / recurrence mark) vetoes on positive evidence
+            //   the two texts describe DIFFERENT event instances. See
+            //   `crate::event_identity` + the design doc it references.
+            //   Supersedes both shims below (bypassed, not consulted).
+            //
+            // - legacy shims (default): ISS-239 temporal guard (48h
+            //   window) + ISS-238 enumeration_group guard. Kept as the
+            //   production gate until the event-identity A/B validates.
+            let guard_blocks = |storage: &crate::storage::Storage, candidate_id: &str| -> bool {
+                let existing = match storage.get(candidate_id) {
+                    Ok(Some(existing)) => existing,
+                    _ => return false,
+                };
+
+                if self.config.dedup_event_identity {
+                    let incoming_sig =
+                        crate::event_identity::EventSignature::from_parts(content, occurred_at);
+                    let existing_sig = crate::event_identity::EventSignature::from_parts(
+                        &existing.content,
+                        existing.occurred_at,
+                    );
+                    return match crate::event_identity::merge_compatible(
+                        &incoming_sig,
+                        &existing_sig,
+                    ) {
+                        crate::event_identity::MergeVerdict::Merge => false,
+                        crate::event_identity::MergeVerdict::Veto(reason) => {
+                            log::info!(
+                                "Dedup event-identity: NOT merging into {} — {:?} (distinct event instance)",
+                                candidate_id,
+                                reason,
+                            );
+                            true
+                        }
+                    };
+                }
+
+                let existing_at = existing.occurred_at;
+                let existing_group = enumeration_group_of(existing.metadata.as_ref());
+                let temporal_blocked = dedup_temporal_guard_blocks(
+                    self.config.dedup_temporal_guard_hours,
+                    occurred_at,
+                    existing_at,
+                );
+                if temporal_blocked {
+                    log::info!(
+                        "Dedup temporal guard: NOT merging into {} — occurred_at delta exceeds {}h window (distinct event instance)",
+                        candidate_id,
+                        self.config.dedup_temporal_guard_hours.unwrap_or_default(),
+                    );
+                    return true;
+                }
+                let incoming_group = enumeration_group_of(metadata.as_ref());
+                let enum_blocked = dedup_enumeration_guard_blocks(
+                    self.config.dedup_enumeration_guard,
+                    incoming_group.as_deref(),
+                    existing_group.as_deref(),
+                );
+                if enum_blocked {
+                    log::info!(
+                        "Dedup enumeration guard: NOT merging into {} — same enumeration_group (distinct list member)",
+                        candidate_id,
+                    );
+                }
+                enum_blocked
+            };
+
             // Phase A: entity Jaccard pre-check (if entities are available)
             if self.config.entity_config.enabled {
                 let entities = self.entity_extractor.extract(content);
@@ -3028,7 +3399,9 @@ impl Memory {
                                     embedding,
                                     &candidate_emb,
                                 );
-                                if sim as f64 >= self.config.dedup_threshold {
+                                if sim as f64 >= self.config.dedup_threshold
+                                    && !guard_blocks(&self.storage, &candidate_id)
+                                {
                                     log::info!(
                                         "Dedup (entity+embedding): merging into {} (jaccard={:.3}, sim={:.4})",
                                         candidate_id, _jaccard, sim
@@ -3089,65 +3462,77 @@ impl Memory {
             // Phase B: embedding-only dedup (existing logic, catches cases without entities)
             if let Some(ref embedding) = pre_embedding {
                 let model_id = self.config.embedding.model_id();
-                if let Ok(Some((existing_id, similarity))) = self.storage.find_nearest_embedding(
+                match self.storage.find_nearest_embedding(
                     embedding,
                     &model_id,
                     Some(ns),
                     self.config.dedup_threshold,
                 ) {
-                    log::info!(
-                        "Dedup: merging into existing memory {} (similarity: {:.4})",
-                        existing_id,
-                        similarity
-                    );
-                    // ISS-019 Step 5.5: same minimal-EnrichedMemory
-                    // construction as the entity-phase merge above.
-                    let incoming_em = crate::enriched::EnrichedMemory::minimal(
-                        content,
-                        crate::dimensions::Importance::new(importance),
-                        source.map(str::to_string),
-                        Some(ns.to_string()),
-                    )
-                    .map_err(|e| -> Box<dyn std::error::Error> {
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "EnrichedMemory::minimal failed in dedup embedding path: {}",
-                                e
-                            ),
-                        ))
-                    })?;
-                    let outcome =
-                        self.storage
-                            .merge_enriched_into(&existing_id, &incoming_em, similarity)?;
-                    if outcome.content_updated {
+                    Ok(Some((existing_id, similarity)))
+                        if !guard_blocks(&self.storage, &existing_id) =>
+                    {
+                        let (existing_id, similarity) = (existing_id, similarity);
                         log::info!(
-                            "Dedup: content updated for {} (merge_count={})",
+                            "Dedup: merging into existing memory {} (similarity: {:.4})",
                             existing_id,
-                            outcome.merge_count,
+                            similarity
                         );
-                    }
-                    if self.config.entity_config.enabled {
-                        let entities = self.entity_extractor.extract(content);
-                        for entity in &entities {
-                            if let Ok(eid) = self.storage.upsert_entity(
-                                &entity.normalized,
-                                entity.entity_type.as_str(),
-                                ns,
-                                None,
-                            ) {
-                                let _ =
-                                    self.storage
-                                        .link_memory_entity(&existing_id, &eid, "mention");
+                        // ISS-019 Step 5.5: same minimal-EnrichedMemory
+                        // construction as the entity-phase merge above.
+                        let incoming_em = crate::enriched::EnrichedMemory::minimal(
+                            content,
+                            crate::dimensions::Importance::new(importance),
+                            source.map(str::to_string),
+                            Some(ns.to_string()),
+                        )
+                        .map_err(|e| -> Box<dyn std::error::Error> {
+                            Box::new(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "EnrichedMemory::minimal failed in dedup embedding path: {}",
+                                    e
+                                ),
+                            ))
+                        })?;
+                        let outcome = self.storage.merge_enriched_into(
+                            &existing_id,
+                            &incoming_em,
+                            similarity,
+                        )?;
+                        if outcome.content_updated {
+                            log::info!(
+                                "Dedup: content updated for {} (merge_count={})",
+                                existing_id,
+                                outcome.merge_count,
+                            );
+                        }
+                        if self.config.entity_config.enabled {
+                            let entities = self.entity_extractor.extract(content);
+                            for entity in &entities {
+                                if let Ok(eid) = self.storage.upsert_entity(
+                                    &entity.normalized,
+                                    entity.entity_type.as_str(),
+                                    ns,
+                                    None,
+                                ) {
+                                    let _ = self.storage.link_memory_entity(
+                                        &existing_id,
+                                        &eid,
+                                        "mention",
+                                    );
+                                }
                             }
                         }
+                        self.last_add_result = Some(crate::lifecycle::AddResult::Merged {
+                            into: existing_id.clone(),
+                            similarity,
+                        });
+                        self.dedup_merge_count += 1;
+                        return Ok(existing_id);
                     }
-                    self.last_add_result = Some(crate::lifecycle::AddResult::Merged {
-                        into: existing_id.clone(),
-                        similarity,
-                    });
-                    self.dedup_merge_count += 1;
-                    return Ok(existing_id);
+                    // Guard-blocked or no near-duplicate — fall through to
+                    // Step 3 and store a distinct row.
+                    _ => {}
                 }
             }
         }
@@ -3557,6 +3942,136 @@ impl Memory {
         }
     }
 
+    /// Record one conversational exchange as memory — the high-level
+    /// "just remember this turn" API (ease-of-use core, GOAL-3).
+    ///
+    /// Applies the content pre-filter, composes the `"{user} → {assistant}"`
+    /// framing, dispatches to the extractor via [`Memory::store_raw`] (LLM
+    /// decides what's worth keeping; verbatim store if no extractor), and
+    /// records any emotional valence the extractor surfaced. This is the
+    /// library home of the intelligence that used to live in RustClaw's
+    /// store hook (design `docs/design-ease-of-use-core.md` §5).
+    ///
+    /// The assistant reply is length-gated (< 20 chars → skipped) so a long
+    /// user message can't smuggle a trivial reply through — parity with the
+    /// RustClaw hook.
+    pub fn remember_exchange(
+        &mut self,
+        user_message: &str,
+        assistant_message: &str,
+        opts: crate::remember::RememberOptions,
+    ) -> Result<crate::remember::RememberOutcome, Box<dyn std::error::Error>> {
+        use crate::remember::{RememberOutcome, RememberSkip};
+        use crate::store_api::{RawStoreOutcome, StorageMeta};
+
+        let user = user_message.trim();
+        let assistant = assistant_message.trim();
+
+        // Length gate — per-side (assistant reply), hook parity.
+        if assistant.len() < 20 {
+            return Ok(RememberOutcome::Skipped {
+                reason: RememberSkip::TooShort,
+            });
+        }
+
+        let content = format!("{user} → {assistant}");
+
+        // Content pre-filter (unless forced).
+        if !opts.force && crate::remember::should_skip_content(&content) {
+            return Ok(RememberOutcome::Skipped {
+                reason: RememberSkip::ContentFiltered,
+            });
+        }
+
+        // Extractor dispatch via the existing store_raw path.
+        let meta = StorageMeta {
+            importance_hint: Some(opts.importance),
+            source: Some(opts.source),
+            namespace: opts.namespace,
+            memory_type_hint: Some(MemoryType::Episodic),
+            ..Default::default()
+        };
+
+        let facts = match self.store_raw(&content, meta)? {
+            RawStoreOutcome::Stored(outcomes) => outcomes.len(),
+            RawStoreOutcome::Skipped { .. } | RawStoreOutcome::Quarantined { .. } => {
+                return Ok(RememberOutcome::Skipped {
+                    reason: RememberSkip::ExtractorSkipped,
+                });
+            }
+        };
+
+        // Emotion drain — feed each (valence, domain) to the emotional bus.
+        // `Memory` has no `process_interaction` (that is a host wrapper); we
+        // drive the accumulator directly on our own connection.
+        let mut emotions = 0;
+        if let Some(emos) = self.take_last_emotions() {
+            if let Ok(acc) = crate::bus::EmpathyAccumulator::new(self.connection()) {
+                for (valence, domain) in &emos {
+                    // Log-and-continue: an emotion write failure must not
+                    // fail the whole remember call (the memory is stored).
+                    let _ = acc.record_emotion(domain, *valence);
+                }
+            }
+            emotions = emos.len();
+        }
+
+        Ok(RememberOutcome::Stored { facts, emotions })
+    }
+
+    /// Zero-options form of [`Memory::remember_exchange`] — the common case.
+    pub fn remember(
+        &mut self,
+        user_message: &str,
+        assistant_message: &str,
+    ) -> Result<crate::remember::RememberOutcome, Box<dyn std::error::Error>> {
+        self.remember_exchange(
+            user_message,
+            assistant_message,
+            crate::remember::RememberOptions::default(),
+        )
+    }
+
+    /// Store one memory with inferred type and importance (ease-of-use core,
+    /// GOAL-2). The zero-friction "jot this down" verb. Type/importance come
+    /// from a fast offline heuristic ([`crate::remember::infer_note_shape`]);
+    /// downstream enrichment may still reclassify. Returns the new id.
+    pub fn note(&mut self, text: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let (ty, importance) = crate::remember::infer_note_shape(text);
+        self.add(text, ty, Some(importance), Some("note"), None)
+    }
+
+    /// Recall: contents only, default limit 5 (ease-of-use core, GOAL-2). The
+    /// zero-friction search form. For confidence/type/metadata use
+    /// [`Memory::search_detailed`].
+    pub fn search(&mut self, query: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        Ok(self
+            .recall(query, 5, None, None)?
+            .into_iter()
+            .map(|r| r.record.content)
+            .collect())
+    }
+
+    /// Recall with full [`RecallResult`] detail (ids, confidence, type) —
+    /// same defaults as [`Memory::search`].
+    pub fn search_detailed(
+        &mut self,
+        query: &str,
+    ) -> Result<Vec<crate::types::RecallResult>, Box<dyn std::error::Error>> {
+        self.recall(query, 5, None, None)
+    }
+
+    /// Surfaced patterns from the synthesis engine, newest first (cap 20)
+    /// (ease-of-use core, GOAL-5). Read-only over already-synthesized rows —
+    /// call [`Memory::synthesize`] first to produce them.
+    pub fn insights(&mut self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        Ok(self
+            .list_insights(Some(20))?
+            .into_iter()
+            .map(|r| r.content)
+            .collect())
+    }
+
     /// Store raw text, running the configured extractor if present.
     ///
     /// Dispatch (see ISS-019 design §3.2):
@@ -3637,7 +4152,15 @@ impl Memory {
             } else {
                 crate::extractor::assemble_with_context(&meta.context, content)
             };
-            match extractor.extract(&extraction_input, meta.occurred_at) {
+            // The extractor resolves relative time against this reference.
+            // Live ingestion has no `occurred_at`, but it happens NOW — the
+            // same fallback the grounding pass below uses. Passing `None`
+            // left the model with no anchor, and it filled `temporal` with
+            // invented years ("8:00重新开跑" → 2024-01-01) that
+            // `derived_date_pin` then wrote into the fact text: 461 of 1089
+            // date-pinned memories in the rustclaw DB were off by >2 days.
+            let extraction_ref = meta.occurred_at.unwrap_or_else(chrono::Utc::now);
+            match extractor.extract(&extraction_input, Some(extraction_ref)) {
                 Ok(facts) if facts.is_empty() => {
                     // ISS-068: the extractor produced zero facts, but
                     // we still admit the raw content into memory so
@@ -3770,6 +4293,20 @@ impl Memory {
                         .map(|f| crate::temporal_grounding::ground_fact(f, ref_time))
                         .collect();
 
+                    // ISS-238: when a single source turn yields MORE than one
+                    // fact, those facts are per-item splits of one enumeration
+                    // ("played Overwatch" / "played Apex Legends"). Tag them
+                    // with a shared, deterministic group id so the dedup
+                    // enumeration guard refuses to collapse them back into one
+                    // (which would drop a member). Single-fact turns get no
+                    // tag — nothing to protect. The id is content-derived so
+                    // it is stable across a replay of the same turn.
+                    let enumeration_group: Option<String> = if facts.len() > 1 {
+                        Some(format!("enum-{}", short_hash(content)))
+                    } else {
+                        None
+                    };
+
                     for (fact_idx, fact) in facts.into_iter().enumerate() {
                         // Cap auto-extracted importance to prevent noise from
                         // dominating recall — same rule as the legacy path.
@@ -3811,6 +4348,20 @@ impl Memory {
                                     obj.insert(
                                         "original_content".to_string(),
                                         serde_json::Value::String(orig.clone()),
+                                    );
+                                }
+                            }
+                            // ISS-238: stamp the shared enumeration group id
+                            // (only present for multi-fact turns) so the dedup
+                            // enumeration guard can identify co-members.
+                            if let Some(ref group) = enumeration_group {
+                                if base.is_null() {
+                                    base = serde_json::json!({});
+                                }
+                                if let Some(obj) = base.as_object_mut() {
+                                    obj.insert(
+                                        "enumeration_group".to_string(),
+                                        serde_json::Value::String(group.clone()),
                                     );
                                 }
                             }
@@ -4375,7 +4926,12 @@ impl Memory {
             // Re-run extractor. (Safe unwrap — guarded by the None-check
             // at the top of the function.)
             let extractor = self.extractor.as_ref().unwrap();
-            let facts_result = extractor.extract(&record.content, record.occurred_at);
+            // Same anchor rule as store_raw: the event time if known, else
+            // when the row was written — never no anchor at all.
+            let facts_result = extractor.extract(
+                &record.content,
+                Some(record.occurred_at.unwrap_or(record.created_at)),
+            );
 
             match facts_result {
                 Ok(facts) if facts.is_empty() => {
@@ -4502,6 +5058,28 @@ impl Memory {
         self.recall_from_namespace(query, limit, context, min_confidence, None)
     }
 
+    /// ISS-185 Phase 3 — recall + a response-level metacognitive aggregate.
+    ///
+    /// Returns the normal results PLUS a [`MetacogSignal`](crate::confidence::
+    /// MetacogSignal) derived from their per-result confidence scores (zero
+    /// new signals — recall already computes each `RecallResult.confidence`).
+    /// The signal's `advice` (Answer / Hedge / Abstain) is the hedge hook a
+    /// caller renders to make a low-confidence recall visibly tentative
+    /// rather than confidently confabulated. Does not change `recall()`.
+    pub fn recall_with_metacog(
+        &mut self,
+        query: &str,
+        limit: usize,
+        context: Option<Vec<String>>,
+        min_confidence: Option<f64>,
+    ) -> Result<(Vec<RecallResult>, crate::confidence::MetacogSignal), Box<dyn std::error::Error>>
+    {
+        let results = self.recall(query, limit, context, min_confidence)?;
+        let confidences: Vec<f64> = results.iter().map(|r| r.confidence).collect();
+        let signal = crate::confidence::aggregate_metacog(&confidences);
+        Ok((results, signal))
+    }
+
     /// Retrieve relevant memories from a specific namespace.
     ///
     /// Uses hybrid search: FTS + embedding + ACT-R activation.
@@ -4621,8 +5199,38 @@ impl Memory {
             // Defense-in-depth: filter out any superseded memories that slipped through SQL filter
             candidates.retain(|r| r.superseded_by.is_none());
 
-            // Hebbian channel (6th channel): score candidates by Hebbian connectivity
-            let candidate_ids: Vec<String> = candidates.iter().map(|r| r.id.clone()).collect();
+            // Relevance range of this query's embedding similarities. The pool
+            // is every embedded memory in the namespace, so raw cosine sits in a
+            // narrow band (live DB: p5–p95 = 0.38–0.55); mapped (sim+1)/2 that is
+            // a 0.04 weighted spread — smaller than the query-independent ACT-R
+            // and Hebbian channels, so the same high-activation memories topped
+            // every recall (2026-11-29: one memory was in the top 5 for 41 of 50
+            // unrelated known-item queries). Min-max over the pool makes the
+            // relevance channel span 0..1 like the others.
+            let (sim_lo, sim_hi) = similarity_map.values().fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            let sim_span = sim_hi - sim_lo;
+
+            // Hebbian channel (6th channel): score candidates by Hebbian
+            // connectivity AMONG THE QUERY-RELEVANT ones. The candidate pool is
+            // the whole namespace, so "linked to another candidate" was true of
+            // every linked memory for every query — a constant 1.0 bonus to the
+            // handful of memories that have links, regardless of the query.
+            // Co-activation only means something between memories this query
+            // actually surfaces: the embedding top-N plus FTS/entity hits.
+            let relevance_pool: std::collections::HashSet<String> = {
+                let mut by_sim: Vec<(&String, f32)> = similarity_map.iter().map(|(k, v)| (k, *v)).collect();
+                by_sim.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                let mut pool: std::collections::HashSet<String> =
+                    by_sim.into_iter().take(limit * 3).map(|(k, _)| k.clone()).collect();
+                pool.extend(fts_results.iter().map(|r| r.id.clone()));
+                pool.extend(entity_scores.keys().cloned());
+                pool
+            };
+            let candidate_ids: Vec<String> = candidates
+                .iter()
+                .map(|r| r.id.clone())
+                .filter(|id| relevance_pool.contains(id))
+                .collect();
             let hebbian_scores = if self.config.hebbian_enabled {
                 Self::hebbian_channel_scores(&self.storage, &candidate_ids)?
             } else {
@@ -4654,6 +5262,10 @@ impl Memory {
             let adj_temporal = raw_temporal_weight * query_analysis.weight_modifiers.temporal;
             let adj_hebbian = raw_hebbian_weight * query_analysis.weight_modifiers.hebbian;
             let adj_somatic = raw_somatic_weight * query_analysis.weight_modifiers.somatic;
+            // 8th channel (ISS-185): reliability. Not query-adaptive — a
+            // memory's trustworthiness doesn't depend on the query type — so
+            // it takes no `weight_modifiers` factor.
+            let adj_reliability = self.config.reliability_weight;
 
             // Runtime normalization — always divide by sum
             let total_weight = adj_fts
@@ -4662,7 +5274,8 @@ impl Memory {
                 + adj_entity
                 + adj_temporal
                 + adj_hebbian
-                + adj_somatic;
+                + adj_somatic
+                + adj_reliability;
             let (
                 fts_weight,
                 emb_weight,
@@ -4671,6 +5284,7 @@ impl Memory {
                 temp_weight,
                 hebb_weight,
                 som_weight,
+                rel_weight,
             ) = if total_weight > 0.0 {
                 (
                     adj_fts / total_weight,
@@ -4680,15 +5294,18 @@ impl Memory {
                     adj_temporal / total_weight,
                     adj_hebbian / total_weight,
                     adj_somatic / total_weight,
+                    adj_reliability / total_weight,
                 )
             } else {
                 let n = 1.0 / 7.0;
-                (n, n, n, n, n, n, n)
+                // Reliability defaults off (0.0); the equal-split fallback
+                // keeps the legacy 7-channel behavior byte-identical.
+                (n, n, n, n, n, n, n, 0.0)
             };
 
             log::debug!(
-                "C7 recall weights: fts={:.3} emb={:.3} actr={:.3} entity={:.3} temporal={:.3} hebbian={:.3} somatic={:.3} (query_type={:?})",
-                fts_weight, emb_weight, actr_weight, ent_weight, temp_weight, hebb_weight, som_weight,
+                "C8 recall weights: fts={:.3} emb={:.3} actr={:.3} entity={:.3} temporal={:.3} hebbian={:.3} somatic={:.3} reliability={:.3} (query_type={:?})",
+                fts_weight, emb_weight, actr_weight, ent_weight, temp_weight, hebb_weight, som_weight, rel_weight,
                 query_analysis.query_type,
             );
 
@@ -4696,8 +5313,12 @@ impl Memory {
                 .into_iter()
                 .map(|record| {
                     // Get embedding similarity (already normalized to -1..1, convert to 0..1)
-                    let embedding_sim = similarity_map.get(&record.id).copied().unwrap_or(0.0);
-                    let embedding_score = (embedding_sim + 1.0) / 2.0; // Normalize to 0..1
+                    let embedding_sim = similarity_map.get(&record.id).copied().unwrap_or(sim_lo);
+                    let embedding_score = if sim_span > f32::EPSILON {
+                        ((embedding_sim - sim_lo) / sim_span).clamp(0.0, 1.0)
+                    } else {
+                        (embedding_sim + 1.0) / 2.0
+                    };
 
                     // Get FTS score (0 if not in FTS results)
                     let fts_score = fts_score_map.get(&record.id).copied().unwrap_or(0.0);
@@ -4733,33 +5354,59 @@ impl Memory {
                     // Somatic channel (7th) — emotional memory bias (Damasio)
                     let somatic_score = somatic_scores.get(&record.id).copied().unwrap_or(0.0);
 
-                    // Combined: 7-channel fusion
+                    // Reliability channel (8th, ISS-185) — deterministic
+                    // per-memory trustworthiness. `rel_weight` is 0.0 unless
+                    // the operator opted in, so this term vanishes by default.
+                    let reliability_score = if rel_weight > 0.0 {
+                        crate::confidence::content_reliability(&record)
+                    } else {
+                        0.0
+                    };
+
+                    // Combined: 8-channel fusion (reliability off by default)
                     let combined_score = (fts_weight * fts_score)
                         + (emb_weight * embedding_score as f64)
                         + (actr_weight * activation_normalized)
                         + (ent_weight * entity_score)
                         + (temp_weight * temporal_score)
                         + (hebb_weight * hebbian_score)
-                        + (som_weight * somatic_score);
+                        + (som_weight * somatic_score)
+                        + (rel_weight * reliability_score);
+
+                    if std::env::var_os("ENGRAM_RECALL_EXPLAIN").is_some() {
+                        eprintln!(
+                            "EXPLAIN {} total={:.3} fts={:.3}*{:.2} emb={:.3}*{:.2} actr={:.3}*{:.2} ent={:.3}*{:.2} temp={:.3}*{:.2} hebb={:.3}*{:.2} som={:.3}*{:.2} rel={:.3}*{:.2}",
+                            record.id, combined_score, fts_score, fts_weight, embedding_score, emb_weight,
+                            activation_normalized, actr_weight, entity_score, ent_weight, temporal_score, temp_weight,
+                            hebbian_score, hebb_weight, somatic_score, som_weight, reliability_score, rel_weight
+                        );
+                    }
 
                     // Type-affinity modulation: weighted max over type_weights × affinity.
-                    // For old memories (no type_weights in metadata), TypeWeights::default() (all 1.0)
-                    // gives: max(1.0 × affinity_i) = max(affinity_i), equivalent to old behavior.
-                    let type_weights =
-                        crate::type_weights::TypeWeights::from_metadata(&record.metadata);
-                    let affinity_multiplier = [
-                        type_weights.factual * query_analysis.type_affinity.factual,
-                        type_weights.episodic * query_analysis.type_affinity.episodic,
-                        type_weights.relational * query_analysis.type_affinity.relational,
-                        type_weights.emotional * query_analysis.type_affinity.emotional,
-                        type_weights.procedural * query_analysis.type_affinity.procedural,
-                        type_weights.opinion * query_analysis.type_affinity.opinion,
-                        type_weights.causal * query_analysis.type_affinity.causal,
-                    ]
-                    .iter()
-                    .cloned()
-                    .fold(f64::NEG_INFINITY, f64::max);
+                    //
+                    // ISS-253: type_weights are a memory's RELATIVE type profile,
+                    // so they are normalized by their own max before use. Raw
+                    // weights live on different scales — hinted memories store
+                    // 1.0/2.0 (`type_weights_favoring`), extractor-inferred ones
+                    // ~0.1–0.9 — and un-normalized, every hinted memory got ×2 on
+                    // EVERY query including neutral ones (437 of ~2,150
+                    // candidates), which is why the same few procedural/episodic
+                    // memories topped unrelated recalls. Normalized, a neutral
+                    // query (affinity all 1.0) gives exactly 1.0 for every
+                    // memory, and a typed query rewards a memory by how strongly
+                    // it leans to that type, not by which code path stored it.
+                    let type_weights = crate::type_weights::TypeWeights::from_metadata(&record.metadata)
+                        .normalized();
+                    let affinity_multiplier = type_affinity_multiplier(
+                        self.config.type_affinity_enabled,
+                        &type_weights,
+                        &query_analysis.type_affinity,
+                    );
                     let final_score = combined_score * affinity_multiplier;
+                    if std::env::var_os("ENGRAM_RECALL_EXPLAIN").is_some() {
+                        eprintln!("FINAL {} final={:.3} combined={:.3} affinity={:.2} type={:?} intent={:?}",
+                            record.id, final_score, combined_score, affinity_multiplier, record.memory_type, query_analysis.query_intent);
+                    }
 
                     (record, final_score, activation)
                 })
@@ -4823,13 +5470,23 @@ impl Memory {
             }
 
             // Hebbian learning: record co-activation (namespace-aware)
-            if self.config.hebbian_enabled && results.len() >= 2 {
+            // ISS-252: co-recall by a background job is not co-use; it would
+            // weld whatever a fixed heartbeat prompt keeps returning.
+            if self.config.hebbian_enabled && results.len() >= 2
+                && self.storage.access_source() == crate::storage::AccessSource::User
+            {
                 let memory_ids: Vec<_> = results.iter().map(|r| r.record.id.clone()).collect();
-                crate::models::record_coactivation_ns(
+                // ISS-245 — separation veto: don't weld distinct-instance
+                // time-far pairs together via co-retrieval.
+                let separated = self.separated_pairs_for_records(
+                    results.iter().map(|r| &r.record),
+                );
+                crate::models::hebbian::record_coactivation_ns_filtered(
                     &mut self.storage,
                     &memory_ids,
                     self.config.hebbian_threshold,
                     ns,
+                    separated.as_ref(),
                 )?;
             }
 
@@ -4837,7 +5494,7 @@ impl Memory {
             // Track which memories are recalled across separate queries.
             // If two memories are recalled within 30 seconds (across different queries),
             // record their co-activation to strengthen Hebbian links.
-            {
+            if self.storage.access_source() == crate::storage::AccessSource::User {
                 let now_instant = std::time::Instant::now();
                 for result in &results {
                     // Check against previously recalled memories within 30s window
@@ -5202,6 +5859,29 @@ impl Memory {
         Ok(scores)
     }
 
+    /// ISS-245 — the set of order-normalized memory-ID pairs among a set of
+    /// co-retrieved records that are recorded as `distinct_instance_of`
+    /// siblings (event-identity veto persisted at consolidation, design v2
+    /// §3.3). Returns `None` when separation is disabled. Reads the
+    /// persisted edges (one indexed query) — NO signature recomputation
+    /// (v1 recomputed O(n²) signatures over the pool; the probe proved that
+    /// signal unreliable without dedup's similarity premise). Hebbian veto
+    /// wants EVERY distinct-instance pair, so `theta_days = None` here (the
+    /// time-far filter is a rerank-side concern, not a co-activation one).
+    fn separated_pairs_for_records<'a, I>(
+        &self,
+        records: I,
+    ) -> Option<std::collections::HashSet<(String, String)>>
+    where
+        I: Iterator<Item = &'a MemoryRecord>,
+    {
+        if !self.config.separation_enabled {
+            return None;
+        }
+        let ids: Vec<String> = records.map(|r| r.id.clone()).collect();
+        self.storage.distinct_instance_pairs(&ids, None).ok()
+    }
+
     /// Remove near-duplicate recall results based on pairwise embedding similarity.
     /// Greedy: iterate in score order, skip any result too similar to an already-kept one.
     /// Backfills from the expanded candidate pool to maintain the requested limit.
@@ -5318,13 +5998,20 @@ impl Memory {
         }
 
         // Hebbian learning: record co-activation (namespace-aware)
-        if self.config.hebbian_enabled && results.len() >= 2 {
+        // ISS-252: only for user recalls (see recall_from_namespace).
+        if self.config.hebbian_enabled && results.len() >= 2
+            && self.storage.access_source() == crate::storage::AccessSource::User
+        {
             let memory_ids: Vec<_> = results.iter().map(|r| r.record.id.clone()).collect();
-            crate::models::record_coactivation_ns(
+            // ISS-245 — separation veto (see recall_ns site).
+            let separated =
+                self.separated_pairs_for_records(results.iter().map(|r| &r.record));
+            crate::models::hebbian::record_coactivation_ns_filtered(
                 &mut self.storage,
                 &memory_ids,
                 self.config.hebbian_threshold,
                 ns,
+                separated.as_ref(),
             )?;
         }
 
@@ -5332,7 +6019,7 @@ impl Memory {
         // Track which memories are recalled across separate queries.
         // If two memories are recalled within 30 seconds (across different queries),
         // record their co-activation to strengthen Hebbian links.
-        {
+        if self.storage.access_source() == crate::storage::AccessSource::User {
             let now_instant = std::time::Instant::now();
             for result in &results {
                 // Check against previously recalled memories within 30s window
@@ -6369,6 +7056,15 @@ impl Memory {
     #[doc(hidden)]
     pub fn set_embedding_provider_for_test(&mut self, provider: EmbeddingProvider) {
         self.embedding = Some(provider);
+    }
+
+    /// Test-only: switch the configured embedding model/dim (and the
+    /// matching provider + storage read scope) without a live Ollama.
+    #[doc(hidden)]
+    pub fn set_embedding_config_for_test(&mut self, cfg: EmbeddingConfig) {
+        self.storage.set_active_embedding_model(Some(&cfg.model_id()));
+        self.embedding = Some(EmbeddingProvider::new(cfg.clone()));
+        self.config.embedding = cfg;
     }
 
     /// Test-only: clear the embedding provider regardless of what
@@ -7789,6 +8485,10 @@ pub struct CompileReport {
     pub candidates_considered: usize,
     /// Number of clusters K2 produced from the K1 candidate set.
     pub clusters_formed: usize,
+    /// ISS-078 — clusters skipped by the cluster-collapse guard because
+    /// they covered more than `max_cluster_coverage` of the candidate set
+    /// (a super-cluster is the corpus restated, not a theme).
+    pub clusters_skipped_oversized: usize,
     /// Number of new `KnowledgeTopic` rows written by K3.
     pub topics_written: usize,
     /// Number of pre-existing topics marked superseded by this run.
@@ -8104,6 +8804,30 @@ fn type_weights_favoring(mt: crate::types::MemoryType) -> crate::type_weights::T
     clippy::items_after_test_module
 )]
 mod confidence_tests {
+
+    // ---------------------------------------------------------------
+    // type_affinity_enabled (2026-12-01)
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn type_affinity_multiplier_disabled_is_exactly_one() {
+        use crate::query_classifier::QueryIntent;
+        let mut tw = crate::type_weights::TypeWeights::default();
+        tw.procedural = 1.0;
+        tw.episodic = 0.1;
+        let howto = QueryIntent::HowTo.type_affinity();
+        // Enabled: a procedural-leaning memory gets the HowTo ×2.5 boost.
+        let on = super::type_affinity_multiplier(true, &tw.normalized(), &howto);
+        assert!((on - 2.5).abs() < 1e-9, "enabled multiplier = {on}");
+        // Disabled: no modulation at all, whatever the intent or profile.
+        let off = super::type_affinity_multiplier(false, &tw.normalized(), &howto);
+        assert_eq!(off, 1.0);
+    }
+
+    #[test]
+    fn type_affinity_defaults_on_for_compatibility() {
+        assert!(crate::config::MemoryConfig::default().type_affinity_enabled);
+    }
     use super::*;
 
     #[test]
@@ -8601,6 +9325,107 @@ mod confidence_tests {
         assert!((config.recall_dedup_threshold - 0.85).abs() < f64::EPSILON);
     }
 
+    // ── ISS-239 dedup temporal guard ────────────────────────────────
+
+    #[test]
+    fn iss239_guard_default_off() {
+        // Default config disables the guard entirely (legacy dedup).
+        let config = MemoryConfig::default();
+        assert_eq!(config.dedup_temporal_guard_hours, None);
+        let t = Utc::now();
+        assert!(!dedup_temporal_guard_blocks(
+            None,
+            Some(t),
+            Some(t - chrono::Duration::days(300)),
+        ));
+    }
+
+    #[test]
+    fn iss239_guard_blocks_distinct_dated_instances() {
+        // Two similar events months apart (bought ANOTHER Prius) — with
+        // a 48h window the merge must be blocked in both directions.
+        let t = Utc::now();
+        let earlier = t - chrono::Duration::days(200);
+        assert!(dedup_temporal_guard_blocks(Some(48), Some(t), Some(earlier)));
+        assert!(dedup_temporal_guard_blocks(Some(48), Some(earlier), Some(t)));
+    }
+
+    #[test]
+    fn iss239_guard_allows_same_day_restatements() {
+        // Re-statement of the same fact hours later still dedups.
+        let t = Utc::now();
+        assert!(!dedup_temporal_guard_blocks(
+            Some(48),
+            Some(t),
+            Some(t - chrono::Duration::hours(5)),
+        ));
+        // Exactly at the window boundary (48h) — NOT blocked (strict >).
+        assert!(!dedup_temporal_guard_blocks(
+            Some(48),
+            Some(t),
+            Some(t - chrono::Duration::hours(48)),
+        ));
+        // Just past the boundary — blocked.
+        assert!(dedup_temporal_guard_blocks(
+            Some(48),
+            Some(t),
+            Some(t - chrono::Duration::hours(49)),
+        ));
+    }
+
+    #[test]
+    fn iss239_guard_requires_both_timestamps() {
+        // Missing occurred_at on either side ⇒ legacy merge behavior
+        // (undated memories can't prove they are distinct instances).
+        let t = Utc::now();
+        assert!(!dedup_temporal_guard_blocks(Some(48), None, Some(t)));
+        assert!(!dedup_temporal_guard_blocks(Some(48), Some(t), None));
+        assert!(!dedup_temporal_guard_blocks(Some(48), None, None));
+    }
+
+    // ── ISS-238 dedup enumeration guard ─────────────────────────────
+
+    #[test]
+    fn iss238_enum_guard_default_off() {
+        // Disabled ⇒ never blocks, even with matching group ids.
+        assert!(!dedup_enumeration_guard_blocks(false, Some("enum-abc"), Some("enum-abc")));
+    }
+
+    #[test]
+    fn iss238_enum_guard_blocks_same_group() {
+        // Enabled + same non-empty group ⇒ block (distinct list members).
+        assert!(dedup_enumeration_guard_blocks(true, Some("enum-abc"), Some("enum-abc")));
+    }
+
+    #[test]
+    fn iss238_enum_guard_allows_different_or_absent_group() {
+        // Different groups ⇒ legacy merge (unrelated memories).
+        assert!(!dedup_enumeration_guard_blocks(true, Some("enum-abc"), Some("enum-xyz")));
+        // Tag absent on either side ⇒ legacy merge (not an enumeration).
+        assert!(!dedup_enumeration_guard_blocks(true, None, Some("enum-abc")));
+        assert!(!dedup_enumeration_guard_blocks(true, Some("enum-abc"), None));
+        assert!(!dedup_enumeration_guard_blocks(true, None, None));
+        // Empty-string group ⇒ never a match (defensive).
+        assert!(!dedup_enumeration_guard_blocks(true, Some(""), Some("")));
+    }
+
+    #[test]
+    fn iss238_enumeration_group_of_reads_user_namespace() {
+        let md = serde_json::json!({
+            "engram": { "version": 2 },
+            "user": { "enumeration_group": "enum-deadbeef", "original_content": "x" }
+        });
+        assert_eq!(
+            enumeration_group_of(Some(&md)).as_deref(),
+            Some("enum-deadbeef")
+        );
+        // Absent tag / absent user block / None metadata ⇒ None.
+        let md_no_tag = serde_json::json!({ "user": { "original_content": "x" } });
+        assert_eq!(enumeration_group_of(Some(&md_no_tag)), None);
+        assert_eq!(enumeration_group_of(Some(&serde_json::json!({}))), None);
+        assert_eq!(enumeration_group_of(None), None);
+    }
+
     // ── C7 Multi-Retrieval Fusion tests ────────────────────────────
 
     fn make_test_record(
@@ -8628,6 +9453,134 @@ mod confidence_tests {
             superseded_by: None,
             metadata: None,
         }
+    }
+
+    // ── ISS-245 separation decider (Hebbian-veto side) ─────────────
+
+    #[test]
+    fn separated_pairs_none_when_disabled() {
+        let mem = Memory::new(":memory:", None).unwrap();
+        // Default config: separation_enabled = false.
+        assert!(!mem.config.separation_enabled);
+        let recs = vec![
+            make_test_record("a", "x", Utc::now()),
+            make_test_record("b", "y", Utc::now()),
+        ];
+        assert!(mem.separated_pairs_for_records(recs.iter()).is_none());
+    }
+
+    #[test]
+    fn separated_pairs_reads_persisted_edge() {
+        // v2: separation reads distinct_instance_of edges written at the
+        // veto site — NOT signature recomputation. Store two real memories
+        // (via storage.add — no extractor), persist a sibling edge, verify
+        // the consumer reads it.
+        let mut mem = Memory::new(":memory:", None).unwrap();
+        mem.config.separation_enabled = true;
+        mem.config.separation_theta_days = 7;
+        let ra = make_test_record("a", "Caroline attended Stockholm Pride", Utc::now());
+        let rb = make_test_record("b", "Caroline attended Gothenburg Pride", Utc::now());
+        mem.storage.add(&ra, "default").unwrap();
+        mem.storage.add(&rb, "default").unwrap();
+        // 30-day gap → time-far sibling.
+        mem.storage
+            .insert_distinct_instance_edge("a", "b", "DistinctTime", Some(30), None)
+            .unwrap();
+        let sep = mem
+            .separated_pairs_for_records([ra, rb].iter())
+            .unwrap();
+        assert!(sep.contains(&("a".to_string(), "b".to_string())));
+        assert_eq!(sep.len(), 1);
+    }
+
+    #[test]
+    fn separated_pairs_empty_without_edges() {
+        // Separation on, but no edges persisted → empty (consumer computes
+        // nothing itself).
+        let mut mem = Memory::new(":memory:", None).unwrap();
+        mem.config.separation_enabled = true;
+        let ra = make_test_record("a", "Caroline attended Stockholm Pride", Utc::now());
+        let rb = make_test_record("b", "Caroline attended Gothenburg Pride", Utc::now());
+        mem.storage.add(&ra, "default").unwrap();
+        mem.storage.add(&rb, "default").unwrap();
+        let sep = mem
+            .separated_pairs_for_records([ra, rb].iter())
+            .unwrap();
+        assert!(sep.is_empty());
+    }
+
+    #[test]
+    fn separated_pairs_hebbian_ignores_theta_for_read() {
+        // Consumer 1 (Hebbian) uses theta=None → even a small-gap edge is
+        // returned (co-activation veto wants every distinct-instance pair).
+        let mut mem = Memory::new(":memory:", None).unwrap();
+        mem.config.separation_enabled = true;
+        mem.config.separation_theta_days = 7;
+        let ra = make_test_record("a", "Melanie went camping at the lake", Utc::now());
+        let rb = make_test_record("b", "Melanie went camping in the forest", Utc::now());
+        mem.storage.add(&ra, "default").unwrap();
+        mem.storage.add(&rb, "default").unwrap();
+        // 2-day gap (< theta) — still a distinct instance for Hebbian.
+        mem.storage
+            .insert_distinct_instance_edge("a", "b", "DistinctTime", Some(2), None)
+            .unwrap();
+        let sep = mem
+            .separated_pairs_for_records([ra, rb].iter())
+            .unwrap();
+        assert_eq!(sep.len(), 1, "Hebbian veto ignores theta");
+    }
+
+    #[test]
+    fn separation_scan_writes_edges_for_vetoed_pairs_no_merge() {
+        // separation_scan persists sibling edges from reconcile candidates
+        // WITHOUT merging (ISS-246-immune). Two distinct-instance dated
+        // memories → one edge; no rows deleted.
+        use chrono::TimeZone;
+        let mut mem = Memory::new(":memory:", None).unwrap();
+        mem.config.separation_enabled = true;
+        let d1 = Utc.with_ymd_and_hms(2023, 7, 15, 12, 0, 0).unwrap();
+        let d2 = Utc.with_ymd_and_hms(2023, 8, 14, 12, 0, 0).unwrap();
+        let ra = MemoryRecord {
+            occurred_at: Some(d1),
+            ..make_test_record("a", "Caroline attended Stockholm Pride", d1)
+        };
+        let rb = MemoryRecord {
+            occurred_at: Some(d2),
+            ..make_test_record("b", "Caroline attended Gothenburg Pride", d2)
+        };
+        mem.storage.add(&ra, "default").unwrap();
+        mem.storage.add(&rb, "default").unwrap();
+        // Hand-build a reconcile candidate (bypass embedding scan).
+        let cands = vec![crate::lifecycle::ReconcileCandidate {
+            id_a: "a".to_string(),
+            id_b: "b".to_string(),
+            similarity: 0.9,
+            entity_overlap: 0.5,
+            content_preview_a: ra.content.clone(),
+            content_preview_b: rb.content.clone(),
+        }];
+        let written = mem.separation_scan(&cands).unwrap();
+        assert_eq!(written, 1, "one vetoed distinct-instance pair → one edge");
+        // No merge/delete: both memories still present.
+        assert!(mem.storage.get("a").unwrap().is_some());
+        assert!(mem.storage.get("b").unwrap().is_some());
+        // Idempotent re-run writes 0.
+        assert_eq!(mem.separation_scan(&cands).unwrap(), 0);
+    }
+
+    #[test]
+    fn separation_scan_noop_when_disabled() {
+        let mem_cands = vec![crate::lifecycle::ReconcileCandidate {
+            id_a: "a".to_string(),
+            id_b: "b".to_string(),
+            similarity: 0.9,
+            entity_overlap: 0.5,
+            content_preview_a: String::new(),
+            content_preview_b: String::new(),
+        }];
+        let mut mem = Memory::new(":memory:", None).unwrap();
+        // separation disabled by default → no-op, no node lookups needed.
+        assert_eq!(mem.separation_scan(&mem_cands).unwrap(), 0);
     }
 
     #[test]
@@ -9021,8 +9974,8 @@ mod confidence_tests {
         use crate::extractor::ExtractedFact;
 
         let fact = ExtractedFact {
-            core_fact: "potato prefers Rust for systems work".into(),
-            participants: Some("potato".into()),
+            core_fact: "alice prefers Rust for systems work".into(),
+            participants: Some("alice".into()),
             temporal: Some("2026-04-22".into()),
             location: None,
             context: None,
@@ -9160,9 +10113,65 @@ mod confidence_tests {
         }
     }
 
-    fn mem_with_capture(
-        fact: &str,
-    ) -> (Memory, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    /// Extractor double that records the reference time it was handed.
+    struct RefCapturingExtractor {
+        refs: std::sync::Arc<std::sync::Mutex<Vec<Option<chrono::DateTime<chrono::Utc>>>>>,
+    }
+
+    impl MemoryExtractor for RefCapturingExtractor {
+        fn extract(
+            &self,
+            _text: &str,
+            reference: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> Result<Vec<crate::extractor::ExtractedFact>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            self.refs.lock().unwrap().push(reference);
+            Ok(vec![crate::extractor::ExtractedFact {
+                core_fact: "restarted the run at 8:00".into(),
+                confidence: "confident".into(),
+                domain: "general".into(),
+                ..Default::default()
+            }])
+        }
+    }
+
+    /// Live ingestion (no `occurred_at`) must still hand the extractor a
+    /// reference time — "now". With `None` the LLM had no anchor and
+    /// invented years that were then pinned into the fact text.
+    #[test]
+    fn live_store_gives_extractor_a_reference_time() {
+        use crate::store_api::StorageMeta;
+        let refs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut mem = Memory::new(":memory:", None).unwrap();
+        mem.set_extractor(Box::new(RefCapturingExtractor { refs: refs.clone() }));
+
+        let before = chrono::Utc::now();
+        mem.store_raw("8:00重新开跑", StorageMeta::default()).expect("store_raw");
+        let after = chrono::Utc::now();
+
+        let refs = refs.lock().unwrap();
+        assert_eq!(refs.len(), 1);
+        let r = refs[0].expect("live store must pass Some(reference), not None");
+        assert!(r >= before && r <= after, "reference must be wall-clock now, got {r}");
+    }
+
+    /// An explicit `occurred_at` (replay/backfill of historical content)
+    /// still wins over wall-clock.
+    #[test]
+    fn explicit_occurred_at_is_the_extraction_reference() {
+        use crate::store_api::StorageMeta;
+        let refs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut mem = Memory::new(":memory:", None).unwrap();
+        mem.set_extractor(Box::new(RefCapturingExtractor { refs: refs.clone() }));
+
+        let t = chrono::DateTime::parse_from_rfc3339("2023-05-08T13:56:00Z").unwrap().with_timezone(&chrono::Utc);
+        let meta = StorageMeta { occurred_at: Some(t), ..StorageMeta::default() };
+        mem.store_raw("yesterday I went to the support group", meta).expect("store_raw");
+
+        assert_eq!(refs.lock().unwrap()[0], Some(t));
+    }
+
+    fn mem_with_capture(fact: &str) -> (Memory, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut mem = Memory::new(":memory:", None).unwrap();
         mem.set_extractor(Box::new(CapturingExtractor {

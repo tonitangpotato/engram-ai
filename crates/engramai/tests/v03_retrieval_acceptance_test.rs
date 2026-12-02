@@ -210,7 +210,7 @@ const KNOWN_ENTITIES: &[&str] = &[
     "monorepo",
     "openai",
     "anthropic",
-    "potato",
+    "alice",
     "sqlite",
 ];
 
@@ -264,7 +264,7 @@ const FIXTURE: &[FixtureQuery] = &[
         label: Intent::Factual,
     },
     FixtureQuery {
-        text: "potato project list",
+        text: "alice project list",
         label: Intent::Factual,
     },
     FixtureQuery {
@@ -469,7 +469,7 @@ const FIXTURE: &[FixtureQuery] = &[
         label: Intent::Hybrid,
     },
     FixtureQuery {
-        text: "overview of potato projects updated last week",
+        text: "overview of alice projects updated last week",
         label: Intent::Hybrid,
     },
 ];
@@ -634,6 +634,8 @@ fn fuse_and_rank_is_pure_repeated_call_byte_identical() {
                 actr_score: Some(0.2),
                 affect_similarity: Some(0.1),
                 ppr_score: None,
+                dimension_affinity: None,
+                reliability_score: None,
             },
             embedding: None,
             reserved: false,
@@ -693,6 +695,8 @@ fn fuse_and_rank_tie_break_is_memory_id_ascending() {
                 actr_score: None,
                 affect_similarity: None,
                 ppr_score: None,
+                dimension_affinity: None,
+                reliability_score: None,
             },
             embedding: None,
             reserved: false,
@@ -744,6 +748,8 @@ proptest! {
             actr_score: a,
             affect_similarity: af,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         let cfg = FusionConfig::locked();
         let weights = cfg.signal_weights.get(Intent::Factual);
@@ -805,7 +811,7 @@ fn classifier_method_is_observable_for_every_query() {
 //
 // End-to-end "MMR actually diversifies a real query against a real
 // substrate" coverage is deferred to the LoCoMo benchmark driver
-// (engram-bench RUN-T??) — it requires `ScoredResult::Memory.embedding`
+// (<project> RUN-T??) — it requires `ScoredResult::Memory.embedding`
 // to be populated, which is ISS-139 Step 5 (HybridSeedRecaller wiring,
 // follow-up commit).
 

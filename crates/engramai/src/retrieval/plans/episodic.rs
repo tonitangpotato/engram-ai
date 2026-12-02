@@ -243,6 +243,15 @@ pub struct EpisodicPlanInputs<'a> {
     /// Per-stage cost controller. Plan never panics on exhaustion — it
     /// short-circuits with whatever it has so far.
     pub budget: BudgetController,
+
+    /// ISS-079 — set by Hybrid's ISS-083 rescue pass. When `true` and the
+    /// window is unresolvable, fall back to a broad lookback
+    /// `[cutoff, now]` instead of downgrading (an empty rescue slot helps
+    /// nobody, and the rescue precondition — all selected sub-plans already
+    /// empty — means there are no candidates to displace, so no recency
+    /// noise). Default `false`: primary routing keeps downgrading exactly
+    /// as before.
+    pub rescue_mode: bool,
 }
 
 /// Knowledge cutoff — earliest instant for which the system has data.
@@ -473,11 +482,22 @@ where
         let window_input = match inputs.time_window.clone() {
             Some(TimeWindow::None) | None => {
                 if text_has_temporal_signal(&inputs.query.text) {
+                    // ISS-RUN-0009/W2: temporal phrase in text, no explicit
+                    // window → broad lookback rather than downgrade.
+                    TimeWindow::Range {
+                        from: None,
+                        to: None,
+                    }
+                } else if inputs.rescue_mode {
+                    // ISS-079: Hybrid rescue slot — a broad lookback beats an
+                    // empty contribution (no candidates to displace here).
                     TimeWindow::Range {
                         from: None,
                         to: None,
                     }
                 } else {
+                    // Primary routing: no temporal signal → downgrade (the
+                    // dispatcher only routes temporal queries here).
                     TimeWindow::None
                 }
             }
@@ -647,6 +667,7 @@ mod tests {
             query: &q,
             time_window: None,
             budget: budget(),
+            rescue_mode: false,
         };
         let now = Utc.with_ymd_and_hms(2026, 4, 27, 0, 0, 0).unwrap();
         let out = plan.execute(inputs, now);
@@ -654,6 +675,75 @@ mod tests {
         assert!(out.memories.is_empty());
         assert!(out.window.is_none());
         assert!(out.projection_mode.is_none());
+    }
+
+    // ── ISS-079 rescue-mode broad-lookback ─────────────────────────
+
+    #[test]
+    fn rescue_mode_no_window_broad_lookback_not_downgrade() {
+        // In Hybrid rescue context, an unwindowed non-temporal query does a
+        // broad lookback (queries the store) instead of downgrading.
+        struct PopulatedStore;
+        impl EpisodicMemoryStore for PopulatedStore {
+            fn memories_in_window(&self, _w: &ResolvedWindow, _l: usize) -> Vec<MemoryId> {
+                vec![MemoryId::from("r-1"), MemoryId::from("r-2")]
+            }
+        }
+        let plan = EpisodicPlan::new(PopulatedStore, KnowledgeCutoff::default());
+        let q = query_no_temporal();
+        let inputs = EpisodicPlanInputs {
+            query: &q,
+            time_window: None,
+            budget: budget(),
+            rescue_mode: true,
+        };
+        let now = Utc.with_ymd_and_hms(2026, 4, 27, 0, 0, 0).unwrap();
+        let out = plan.execute(inputs, now);
+        assert_eq!(out.outcome, EpisodicOutcome::Ok, "rescue → broad lookback, not downgrade");
+        assert!(!out.memories.is_empty());
+        assert!(out.window.is_some());
+    }
+
+    #[test]
+    fn rescue_mode_false_still_downgrades() {
+        // Regression lock: primary routing (rescue_mode=false) unchanged.
+        let plan = EpisodicPlan::default();
+        let q = query_no_temporal();
+        let inputs = EpisodicPlanInputs {
+            query: &q,
+            time_window: None,
+            budget: budget(),
+            rescue_mode: false,
+        };
+        let now = Utc.with_ymd_and_hms(2026, 4, 27, 0, 0, 0).unwrap();
+        let out = plan.execute(inputs, now);
+        assert_eq!(out.outcome, EpisodicOutcome::DowngradedFromEpisodic);
+    }
+
+    #[test]
+    fn rescue_mode_explicit_window_takes_priority() {
+        // rescue_mode does not override an explicit window.
+        struct PopulatedStore;
+        impl EpisodicMemoryStore for PopulatedStore {
+            fn memories_in_window(&self, _w: &ResolvedWindow, _l: usize) -> Vec<MemoryId> {
+                vec![MemoryId::from("x-1")]
+            }
+        }
+        let plan = EpisodicPlan::new(PopulatedStore, KnowledgeCutoff::default());
+        let q = query_no_temporal();
+        let now = Utc.with_ymd_and_hms(2026, 4, 27, 12, 0, 0).unwrap();
+        let inputs = EpisodicPlanInputs {
+            query: &q,
+            time_window: Some(TimeWindow::Relative(std::time::Duration::from_secs(3600))),
+            budget: budget(),
+            rescue_mode: true,
+        };
+        let out = plan.execute(inputs, now);
+        // The explicit 1h window resolved and drove the store — outcome Ok,
+        // window is the explicit one (1h), not the broad rescue lookback.
+        assert_eq!(out.outcome, EpisodicOutcome::Ok);
+        let w = out.window.expect("explicit window resolved");
+        assert_eq!(w.end - w.start, chrono::Duration::hours(1));
     }
 
     /// W2 regression: when the dispatcher routes to Episodic because the
@@ -678,6 +768,7 @@ mod tests {
             query: &q,
             time_window: None, // <-- the bug: classifier didn't populate this
             budget: budget(),
+            rescue_mode: false,
         };
         let now = Utc.with_ymd_and_hms(2026, 4, 27, 0, 0, 0).unwrap();
         let out = plan.execute(inputs, now);
@@ -717,6 +808,7 @@ mod tests {
             query: &q,
             time_window: Some(early_window),
             budget: budget(),
+            rescue_mode: false,
         };
         let now = Utc.with_ymd_and_hms(2026, 4, 27, 0, 0, 0).unwrap();
         let out = plan.execute(inputs, now);
@@ -738,6 +830,7 @@ mod tests {
             query: &q,
             time_window: Some(window),
             budget: budget(),
+            rescue_mode: false,
         };
         let now = Utc.with_ymd_and_hms(2026, 4, 27, 0, 0, 0).unwrap();
         let out = plan.execute(inputs, now);
@@ -805,6 +898,7 @@ mod tests {
             query: &q,
             time_window: Some(window),
             budget: budget(),
+            rescue_mode: false,
         };
         let now = Utc.with_ymd_and_hms(2026, 4, 27, 0, 0, 0).unwrap();
         let out = plan.execute(inputs, now);
@@ -829,6 +923,7 @@ mod tests {
             query: &q,
             time_window: Some(window),
             budget: budget(),
+            rescue_mode: false,
         };
         let now = Utc.with_ymd_and_hms(2026, 4, 27, 0, 0, 0).unwrap();
         let out = plan.execute(inputs, now);

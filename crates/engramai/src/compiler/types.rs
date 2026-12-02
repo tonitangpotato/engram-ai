@@ -183,7 +183,7 @@ mod dimensions_tests {
     fn from_metadata_fully_populated() {
         let meta = Some(json!({
             "dimensions": {
-                "participants": "potato",
+                "participants": "alice",
                 "temporal": "2026-04-22",
                 "stance": "prefers Rust",
                 "domain": "coding",
@@ -192,7 +192,7 @@ mod dimensions_tests {
             }
         }));
         let d = Dimensions::from_metadata(&meta).expect("Some");
-        assert_eq!(d.participants.as_deref(), Some("potato"));
+        assert_eq!(d.participants.as_deref(), Some("alice"));
         assert_eq!(d.stance.as_deref(), Some("prefers Rust"));
         assert_eq!(d.domain.as_deref(), Some("coding"));
         assert_eq!(d.valence, Some(0.7));

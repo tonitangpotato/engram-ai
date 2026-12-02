@@ -113,8 +113,14 @@ where
         // ── Aggregate contributing entities (step 1). ────────────────
         let mut contributing: Vec<Uuid> = Vec::new();
         {
+            // ISS-158 parity: the store must decode topic/entity vectors at the
+            // configured dim, not the crate default — otherwise a non-768 embedder
+            // fails every topic write (DimMismatch) and every topic read (Invariant).
+            let dim = memory.embedding_config().dimensions;
             let conn = memory.storage_mut().connection_mut();
-            let store = SqliteGraphStore::new(conn).with_namespace(namespace);
+            let store = SqliteGraphStore::new(conn)
+                .with_namespace(namespace)
+                .with_embedding_dim(dim);
             for mid in &cluster.memory_ids {
                 match store.entities_linked_to_memory(mid) {
                     Ok(ents) => {
@@ -190,8 +196,14 @@ where
         let mut superseded_old: Option<Uuid> = None;
         let mut best_overlap: f32 = 0.0;
         {
+            // ISS-158 parity: the store must decode topic/entity vectors at the
+            // configured dim, not the crate default — otherwise a non-768 embedder
+            // fails every topic write (DimMismatch) and every topic read (Invariant).
+            let dim = memory.embedding_config().dimensions;
             let conn = memory.storage_mut().connection_mut();
-            let store = SqliteGraphStore::new(conn).with_namespace(namespace);
+            let store = SqliteGraphStore::new(conn)
+                .with_namespace(namespace)
+                .with_embedding_dim(dim);
             // Cap at a reasonable bound — exhaustive scan acceptable until
             // namespace topic-counts get large; v0.4 will index this.
             let live = store
@@ -250,8 +262,14 @@ where
         topic.synthesis_run_id = Some(pipeline_run_id);
 
         {
+            // ISS-158 parity: the store must decode topic/entity vectors at the
+            // configured dim, not the crate default — otherwise a non-768 embedder
+            // fails every topic write (DimMismatch) and every topic read (Invariant).
+            let dim = memory.embedding_config().dimensions;
             let conn = memory.storage_mut().connection_mut();
-            let mut store = SqliteGraphStore::new(conn).with_namespace(namespace);
+            let mut store = SqliteGraphStore::new(conn)
+                .with_namespace(namespace)
+                .with_embedding_dim(dim);
             store
                 .insert_entity(&topic_entity)
                 .map_err(|e| ClusterFail {
@@ -315,8 +333,14 @@ where
                 occurred_at: occurred_secs,
                 resolved_at: None,
             };
+            // ISS-158 parity: the store must decode topic/entity vectors at the
+            // configured dim, not the crate default — otherwise a non-768 embedder
+            // fails every topic write (DimMismatch) and every topic read (Invariant).
+            let dim = memory.embedding_config().dimensions;
             let conn = memory.storage_mut().connection_mut();
-            let mut store = SqliteGraphStore::new(conn).with_namespace(namespace);
+            let mut store = SqliteGraphStore::new(conn)
+                .with_namespace(namespace)
+                .with_embedding_dim(dim);
             if let Err(e) = store.record_extraction_failure(&failure) {
                 log::warn!(
                     "knowledge_compile: failed to record cluster failure ({}): {} (original: {})",

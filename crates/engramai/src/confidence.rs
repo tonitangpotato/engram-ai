@@ -273,6 +273,84 @@ pub fn confidence_to_signal(
     sig
 }
 
+// ---------------------------------------------------------------------------
+// ISS-185 — response-level metacognitive aggregate (Phase 3 hedge closure)
+// ---------------------------------------------------------------------------
+
+/// Mean-confidence hedge threshold (design §2.1). Below this the recall is
+/// hedged even if the top result clears CERTAIN.
+pub const METACOG_MEAN_HEDGE: f64 = 0.5;
+
+/// The behavioral recommendation derived from a recall's confidence
+/// distribution — the actual "hedge hook" (ISS-185 AC-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MetacogAdvice {
+    /// Results trustworthy — answer normally.
+    Answer,
+    /// Results exist but confidence is low — answer WITH hedging language
+    /// and surface the uncertainty.
+    Hedge,
+    /// Results too weak to ground an answer — prefer "I don't know / let me
+    /// verify" over confident confabulation.
+    Abstain,
+}
+
+/// Response-level metacognitive aggregate, computed from the per-result
+/// confidence scores the substrate already produces. Zero new signals.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MetacogSignal {
+    /// Mean confidence of the results ([0,1]).
+    pub mean_confidence: f64,
+    /// Confidence of the TOP result (rank 0) — the one generation leans on.
+    pub top_confidence: f64,
+    /// Count of results below the UNCERTAIN threshold (0.4).
+    pub n_uncertain: usize,
+    /// Total results considered.
+    pub n: usize,
+    /// The behavioral recommendation.
+    pub advice: MetacogAdvice,
+}
+
+/// Aggregate a slice of per-result confidence scores (rank order — index 0
+/// is the top result) into a [`MetacogSignal`]. Deterministic; reuses the
+/// existing `confidence_thresholds`. Empty input → `Abstain`.
+pub fn aggregate_metacog(confidences: &[f64]) -> MetacogSignal {
+    use confidence_thresholds::{CERTAIN, UNCERTAIN};
+    let n = confidences.len();
+    if n == 0 {
+        return MetacogSignal {
+            mean_confidence: 0.0,
+            top_confidence: 0.0,
+            n_uncertain: 0,
+            n: 0,
+            advice: MetacogAdvice::Abstain,
+        };
+    }
+    let sum: f64 = confidences.iter().sum();
+    let mean_confidence = sum / n as f64;
+    let top_confidence = confidences[0];
+    let n_uncertain = confidences.iter().filter(|c| **c < UNCERTAIN).count();
+
+    let advice = if top_confidence < UNCERTAIN {
+        MetacogAdvice::Abstain
+    } else if top_confidence < CERTAIN
+        || mean_confidence < METACOG_MEAN_HEDGE
+        || n_uncertain * 2 > n
+    {
+        MetacogAdvice::Hedge
+    } else {
+        MetacogAdvice::Answer
+    };
+
+    MetacogSignal {
+        mean_confidence,
+        top_confidence,
+        n_uncertain,
+        n,
+        advice,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,5 +537,55 @@ mod tests {
         assert!(sig.arousal > 0.3, "arousal was {}", sig.arousal);
         // No query → no context
         assert!(sig.context.is_none());
+    }
+
+    // ── ISS-185 aggregate_metacog ──────────────────────────────────
+
+    #[test]
+    fn metacog_empty_is_abstain() {
+        let s = aggregate_metacog(&[]);
+        assert_eq!(s.advice, MetacogAdvice::Abstain);
+        assert_eq!(s.n, 0);
+    }
+
+    #[test]
+    fn metacog_high_confidence_is_answer() {
+        // top ≥ 0.8, mean ≥ 0.5, few uncertain → Answer.
+        let s = aggregate_metacog(&[0.9, 0.85, 0.7, 0.6]);
+        assert_eq!(s.advice, MetacogAdvice::Answer);
+        assert!((s.top_confidence - 0.9).abs() < 1e-9);
+        assert_eq!(s.n_uncertain, 0);
+    }
+
+    #[test]
+    fn metacog_low_top_is_hedge() {
+        // top below CERTAIN (0.8) → Hedge.
+        let s = aggregate_metacog(&[0.6, 0.55, 0.5]);
+        assert_eq!(s.advice, MetacogAdvice::Hedge);
+    }
+
+    #[test]
+    fn metacog_very_low_top_is_abstain() {
+        // top below UNCERTAIN (0.4) → Abstain.
+        let s = aggregate_metacog(&[0.3, 0.9]);
+        assert_eq!(s.advice, MetacogAdvice::Abstain);
+    }
+
+    #[test]
+    fn metacog_uncertain_majority_is_hedge() {
+        // top clears CERTAIN but >half are uncertain → Hedge.
+        let s = aggregate_metacog(&[0.9, 0.2, 0.1, 0.15]);
+        assert_eq!(s.advice, MetacogAdvice::Hedge);
+        assert_eq!(s.n_uncertain, 3);
+    }
+
+    #[test]
+    fn metacog_low_mean_is_hedge() {
+        // top clears CERTAIN, no uncertain majority (only 1 of 3 < 0.4),
+        // but mean < 0.5 → Hedge. mean([0.85,0.42,0.10]) = 0.457.
+        let s = aggregate_metacog(&[0.85, 0.42, 0.10]);
+        assert_eq!(s.advice, MetacogAdvice::Hedge);
+        assert!(s.mean_confidence < METACOG_MEAN_HEDGE, "mean {}", s.mean_confidence);
+        assert_eq!(s.n_uncertain, 1, "not an uncertain majority");
     }
 }

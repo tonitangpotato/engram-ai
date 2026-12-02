@@ -17,7 +17,7 @@
 //! ```bash
 //! cargo run --release --example locomo_conv26_baseline_v02 -- \
 //!   --db .gid/issues/_smoke-locomo-2026-04-27/locomo-conv26-s1-3-postd991715.db \
-//!   --dataset /Users/potato/clawd/projects/cogmembench/datasets/locomo/data/locomo10.json \
+//!   --dataset ~/projects/cogmembench/datasets/locomo/data/locomo10.json \
 //!   --max-session 3 \
 //!   --limit 5 \
 //!   --ns locomo-conv26-postd991715

@@ -59,7 +59,7 @@ fn somatic_marker_boosts_emotional_memories() {
 
     // Add an emotional memory and a factual memory
     mem.add(
-        "potato said he trusts me — that made me feel valued",
+        "alice said he trusts me — that made me feel valued",
         MemoryType::Emotional,
         Some(0.9),
         Some("test"),
@@ -67,7 +67,7 @@ fn somatic_marker_boosts_emotional_memories() {
     )
     .unwrap();
     mem.add(
-        "potato prefers dark mode in his editor",
+        "alice prefers dark mode in his editor",
         MemoryType::Factual,
         Some(0.3),
         Some("test"),
@@ -75,13 +75,13 @@ fn somatic_marker_boosts_emotional_memories() {
     )
     .unwrap();
 
-    // Prime the somatic marker with a strong positive valence for "potato" queries.
+    // Prime the somatic marker with a strong positive valence for "alice" queries.
     // We do this by directly accessing the interoceptive hub.
     {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         let mut hasher = DefaultHasher::new();
-        "potato".hash(&mut hasher);
+        "alice".hash(&mut hasher);
         let hash = hasher.finish();
         // Feed strong positive emotional signal 10 times (builds full encounter confidence)
         let hub = mem.interoceptive_hub_mut();
@@ -90,12 +90,12 @@ fn somatic_marker_boosts_emotional_memories() {
         }
     }
 
-    // Now recall "potato" — emotional memory should get a somatic boost
-    let results = mem.recall("potato", 5, None, None).unwrap();
+    // Now recall "alice" — emotional memory should get a somatic boost
+    let results = mem.recall("alice", 5, None, None).unwrap();
     assert!(results.len() >= 2, "should find both memories");
 
     // The emotional memory should rank higher due to somatic boost
-    // (both match "potato" in FTS, but the emotional one gets somatic advantage)
+    // (both match "alice" in FTS, but the emotional one gets somatic advantage)
     let first = &results[0];
     assert!(
         first.record.content.contains("trusts me"),

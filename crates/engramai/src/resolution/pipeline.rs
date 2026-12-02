@@ -714,14 +714,18 @@ impl<S: GraphStore + Send + ?Sized + 'static> ResolutionPipeline<S> {
             // `assigned_id = candidate_id` (a placeholder; persist
             // records `unresolved_defer` and skips the entry).
             let assigned_id = match &outcome.decision {
-                Decision::CreateNew => {
-                    deterministic_entity_id(&draft.canonical_name, &draft.kind, ctx.namespace.as_str())
-                }
+                Decision::CreateNew => deterministic_entity_id(
+                    &draft.canonical_name,
+                    &draft.kind,
+                    ctx.namespace.as_str(),
+                ),
                 Decision::MergeInto { candidate_id } => *candidate_id,
                 Decision::DeferToLlm { candidate_id } => match self.config.on_tiebreak_failure {
-                    OnTiebreakFailure::Conservative => {
-                        deterministic_entity_id(&draft.canonical_name, &draft.kind, ctx.namespace.as_str())
-                    }
+                    OnTiebreakFailure::Conservative => deterministic_entity_id(
+                        &draft.canonical_name,
+                        &draft.kind,
+                        ctx.namespace.as_str(),
+                    ),
                     OnTiebreakFailure::Abort => *candidate_id,
                 },
             };
@@ -1472,6 +1476,127 @@ mod backfill_tests {
         );
         // memory_id derivation is deterministic for the same memory.
         assert_eq!(d1.memory_id, d2.memory_id);
+    }
+
+    // -----------------------------------------------------------------
+    // ISS-077 — same-episode duplicate mentions must NOT split entities.
+    //
+    // Filed 2026-04-30 when `CreateNew` minted `Uuid::new_v4()`: two
+    // "Caroline" drafts in one batch each missed the (empty) store,
+    // each went CreateNew, and each got a DIFFERENT random id → split
+    // entity, split mention edges. The proposed fix was an in-batch
+    // resolution map inside `resolve_entities`.
+    //
+    // ISS-209 closed the gap by a stronger structural route: CreateNew
+    // now mints a DETERMINISTIC id (`canonical_entity_id` over
+    // `lowercase(name)|namespace`), so N same-name drafts in one batch
+    // — or across batches, or across processes — all mint the SAME id
+    // without needing any in-batch map. `apply_graph_delta` upserts by
+    // PK, collapsing the duplicate entity rows into one; every mention
+    // row points at that one id. These tests pin the contract so a
+    // future revert to random ids fails loudly.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn iss077_duplicate_drafts_in_one_batch_resolve_to_one_entity_id() {
+        use crate::resolution::context::{DraftEntity, KindSource};
+
+        // Two identical "Caroline" drafts in the SAME batch — the exact
+        // ISS-077 repro shape (extractor/lift dedup bypassed on purpose:
+        // this pins resolve_entities' own behavior, not upstream filters).
+        let mem = fixture_memory("mem-iss077", "Caroline talked to Caroline's group.");
+        let mut ctx = PipelineContext::new(mem, Uuid::nil(), None, "default".to_string());
+        let draft = DraftEntity {
+            canonical_name: "Caroline".into(),
+            kind: EntityKind::Person,
+            aliases: vec!["caroline".into()],
+            subtype_hint: None,
+            kind_source: KindSource::DictionaryMatch,
+            first_seen: Utc.with_ymd_and_hms(2026, 4, 26, 12, 0, 0).unwrap(),
+            last_seen: Utc.with_ymd_and_hms(2026, 4, 26, 12, 0, 0).unwrap(),
+            somatic_fingerprint: None,
+            embedding: None,
+        };
+        ctx.entity_drafts = vec![draft.clone(), draft];
+
+        let pipe = build_pipeline(vec![]);
+        let mut stats = ResolutionStats::default();
+        let decisions = pipe
+            .resolve_entities(&mut ctx, &mut stats)
+            .expect("resolve ok");
+
+        // Both drafts miss the empty StubStore → both CreateNew — and
+        // BOTH must carry the same deterministic id.
+        assert_eq!(decisions.len(), 2, "one decision per draft");
+        assert_eq!(
+            decisions[0].assigned_id, decisions[1].assigned_id,
+            "ISS-077: same-batch duplicate mentions must map to ONE entity id"
+        );
+
+        // The delta's mention rows must both point at that single id, so
+        // spreading activation sees one node with two mentions — never a
+        // split pair it can't bridge.
+        let delta = build_delta_with_policy(
+            &ctx,
+            &decisions,
+            &[],
+            crate::resolution::pipeline::OnTiebreakFailure::Conservative,
+        );
+        assert_eq!(delta.mentions.len(), 2, "both mentions persisted");
+        assert_eq!(
+            delta.mentions[0].entity_id, delta.mentions[1].entity_id,
+            "ISS-077: mention edges must not split across duplicate entities"
+        );
+        let distinct: std::collections::HashSet<Uuid> =
+            delta.entities.iter().map(|e| e.id).collect();
+        assert_eq!(
+            distinct.len(),
+            1,
+            "ISS-077: delta must carry exactly one distinct entity id, got {distinct:?}"
+        );
+    }
+
+    #[test]
+    fn iss077_repeated_triple_endpoint_lifts_to_one_draft() {
+        // Upstream layer: `lift_novel_endpoints` dedups by lowercased
+        // key, so "Caroline" appearing as the subject of two triples in
+        // one episode yields ONE draft (plus one per distinct object).
+        let mem = fixture_memory("mem-iss077-lift", "irrelevant");
+        let mut ctx = PipelineContext::new(mem, Uuid::nil(), None, "default".to_string());
+        ctx.extracted_triples = vec![
+            Triple::new(
+                "Caroline".to_string(),
+                crate::triple::Predicate::RelatedTo,
+                "Acme".to_string(),
+                0.9,
+            ),
+            Triple::new(
+                "caroline".to_string(), // case variant on purpose
+                crate::triple::Predicate::RelatedTo,
+                "painting".to_string(),
+                0.9,
+            ),
+        ];
+        lift_novel_endpoints(&mut ctx);
+
+        let caroline_drafts = ctx
+            .entity_drafts
+            .iter()
+            .filter(|d| d.canonical_name.eq_ignore_ascii_case("caroline"))
+            .count();
+        assert_eq!(
+            caroline_drafts, 1,
+            "lift must dedup case-variant repeats of the same endpoint"
+        );
+        assert_eq!(
+            ctx.entity_drafts.len(),
+            3,
+            "caroline + acme + painting; got {:?}",
+            ctx.entity_drafts
+                .iter()
+                .map(|d| &d.canonical_name)
+                .collect::<Vec<_>>()
+        );
     }
 }
 

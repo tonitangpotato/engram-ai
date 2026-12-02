@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/engramai.svg)](https://crates.io/crates/engramai)
 [![docs.rs](https://docs.rs/engramai/badge.svg)](https://docs.rs/engramai)
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 
 Engram is a **memory system for AI agents** built on cognitive science models — not vector similarity. It implements the mechanisms that make biological memory work: activation decay (ACT-R), forgetting curves (Ebbinghaus), associative strengthening (Hebbian/STDP), sleep consolidation, and automatic insight synthesis from memory clusters.
 
@@ -185,7 +185,7 @@ bus.record_emotion("coding", -0.3, "CI broke again")?;
 let trends = bus.get_trends()?;
 
 // Drive alignment — scores how well content aligns with agent's goals
-let drives = vec![Drive { text: "帮 potato 实现财务自由".into(), weight: 1.0 }];
+let drives = vec![Drive { text: "帮用户实现财务自由".into(), weight: 1.0 }];
 let identity = Identity { drives, ..Default::default() };
 let score = bus.score_alignment(&identity, "revenue increased 20%")?;
 ```
@@ -331,7 +331,7 @@ Memories → Cluster Discovery → Gate Check → LLM Insight → Provenance →
 | `Factual` | Facts, knowledge | "Rust 1.75 introduced async fn in traits" |
 | `Episodic` | Events, experiences | "Deployed v2.0 at 3am, broke prod" |
 | `Procedural` | How-to, processes | "To deploy: cargo build --release, scp, restart" |
-| `Relational` | People, connections | "potato prefers Rust over Python for systems" |
+| `Relational` | People, connections | "alice prefers Rust over Python for systems" |
 | `Emotional` | Feelings, reactions | "Frustrated by the third CI failure today" |
 | `Opinion` | Preferences, views | "GraphQL is overengineered for most use cases" |
 | `Causal` | Cause → effect | "Skipping tests → prod outage last Tuesday" |
@@ -482,16 +482,20 @@ src/
 
 ## License
 
-AGPL-3.0-or-later. See [LICENSE](LICENSE) for details.
+Apache-2.0. See [LICENSE](https://github.com/<project>/engram-ai/blob/main/LICENSE). Releases up to 0.2.3 were AGPL-3.0-or-later.
 
 ## Citation
 
 ```bibtex
 @software{engramai,
   title = {Engram: Neuroscience-Grounded Memory for AI Agents},
-  author = {Toni Tang},
+  author = {<project>},
   year = {2026},
-  url = {https://github.com/tonitangpotato/engram-ai},
+  url = {https://github.com/<project>/engram-ai},
   note = {Rust. ACT-R, Hebbian learning, Ebbinghaus forgetting, cognitive synthesis.}
 }
 ```
+
+## Contact
+
+Questions, team setups, custom work: <project>@gmail.com · GitHub [@<project>](https://github.com/<project>)

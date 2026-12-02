@@ -8614,7 +8614,9 @@ mod tests {
         // the alias table references), then forcibly NULL out the node's
         // last_seen to reproduce the historic storage.rs projection bug.
         let e = insert_test_entity(&mut store, "Caroline", EntityKind::Person, now, None);
-        store.upsert_alias("caroline", "Caroline", e.id, None).unwrap();
+        store
+            .upsert_alias("caroline", "Caroline", e.id, None)
+            .unwrap();
         conn.execute(
             "UPDATE nodes SET last_seen = NULL WHERE id = ?1",
             rusqlite::params![e.id.to_string()],
@@ -8628,7 +8630,11 @@ mod tests {
             .search_candidates(&q)
             .expect("ISS-210: NULL last_seen must not crash candidate mapping");
 
-        assert_eq!(got.len(), 1, "the null-last_seen entity is still a candidate");
+        assert_eq!(
+            got.len(),
+            1,
+            "the null-last_seen entity is still a candidate"
+        );
         assert_eq!(got[0].entity_id, e.id);
         assert!(got[0].alias_match, "alias path");
     }
@@ -12264,7 +12270,10 @@ mod tests {
         let adj_default = store.load_adjacency("default").unwrap();
         assert_eq!(adj_default.len(), 2);
         assert!(adj_default.index_of("a").is_some());
-        assert!(adj_default.index_of("x").is_none(), "other-ns edge invisible");
+        assert!(
+            adj_default.index_of("x").is_none(),
+            "other-ns edge invisible"
+        );
 
         let adj_other = store.load_adjacency("other-ns").unwrap();
         assert_eq!(adj_other.len(), 2);

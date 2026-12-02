@@ -33,6 +33,22 @@ pub fn record_coactivation_ns(
     threshold: i32,
     namespace: &str,
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    record_coactivation_ns_filtered(storage, memory_ids, threshold, namespace, None)
+}
+
+/// Namespace-aware co-activation with an optional separation veto set
+/// (ISS-245). `separated_pairs`, when `Some`, contains order-normalized
+/// `(min_id, max_id)` pairs the caller's integrate-vs-separate decider
+/// classified as `DistinctFar` — those pairs are SKIPPED (no link formed,
+/// no count incremented), so recurring/sibling instances don't weld
+/// together via repeated co-retrieval. `None` = legacy behavior (all pairs).
+pub fn record_coactivation_ns_filtered(
+    storage: &mut Storage,
+    memory_ids: &[String],
+    threshold: i32,
+    namespace: &str,
+    separated_pairs: Option<&std::collections::HashSet<(String, String)>>,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     if memory_ids.len() < 2 {
         return Ok(vec![]);
     }
@@ -44,6 +60,18 @@ pub fn record_coactivation_ns(
         for j in (i + 1)..memory_ids.len() {
             let id1 = &memory_ids[i];
             let id2 = &memory_ids[j];
+
+            // ISS-245 separation veto — skip DistinctFar pairs.
+            if let Some(sep) = separated_pairs {
+                let key = if id1 <= id2 {
+                    (id1.clone(), id2.clone())
+                } else {
+                    (id2.clone(), id1.clone())
+                };
+                if sep.contains(&key) {
+                    continue;
+                }
+            }
 
             let formed = storage.record_coactivation_ns(id1, id2, threshold, namespace)?;
             if formed {

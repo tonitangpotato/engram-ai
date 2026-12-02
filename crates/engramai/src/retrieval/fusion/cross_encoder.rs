@@ -98,6 +98,14 @@ pub struct CrossEncoderConfig {
     pub k_in: usize,
     /// Threads for ONNX intra-op parallelism. Default 4 (matches spike).
     pub intra_threads: usize,
+    /// Maximum sequence length the ONNX model's position-embedding table
+    /// supports (ISS-237). The tokenized `query + doc` concat is truncated
+    /// to this many tokens — doc-side only (`OnlySecond`), keeping the
+    /// full query — before hitting the session. Without this, a >512-token
+    /// concat overflows BERT's fixed position table and the rerank for
+    /// that query hard-errors ("512 by 2243" broadcast failure). Default
+    /// 512 (ms-marco-MiniLM and every BERT-base derivative).
+    pub max_seq_len: usize,
 }
 
 impl CrossEncoderConfig {
@@ -116,6 +124,7 @@ impl CrossEncoderConfig {
             tokenizer_path: base.join("tokenizer.json"),
             k_in: 50,
             intra_threads: 4,
+            max_seq_len: 512,
         }
     }
 }
@@ -159,8 +168,25 @@ impl CrossEncoderReranker {
             )));
         }
 
-        let tokenizer = Tokenizer::from_file(&cfg.tokenizer_path)
+        let mut tokenizer = Tokenizer::from_file(&cfg.tokenizer_path)
             .map_err(|e| RetrievalError::ConfigError(format!("tokenizer load: {e}")))?;
+
+        // ISS-237: clamp the tokenized pair to the model's position-table
+        // capacity. Strategy `OnlySecond` = truncate the DOC side only,
+        // keeping the full query — standard cross-encoder practice (the
+        // query is short and load-bearing; the doc tail is the safest cut).
+        // Without this a >512-token concat overflows BERT's fixed position
+        // embedding ("512 by 2243" broadcast error) and the whole rerank
+        // for that query fails, degrading retrieval to fusion-only.
+        tokenizer
+            .with_truncation(Some(tokenizers::tokenizer::TruncationParams {
+                max_length: cfg.max_seq_len,
+                strategy: tokenizers::tokenizer::TruncationStrategy::OnlySecond,
+                ..Default::default()
+            }))
+            .map_err(|e| {
+                RetrievalError::ConfigError(format!("tokenizer with_truncation: {e}"))
+            })?;
 
         let session = build_session(&cfg.model_path, cfg.intra_threads)?;
 
@@ -341,6 +367,7 @@ mod tests {
             score,
             sub_scores: SubScores::default(),
             embedding: None,
+            reserved: false,
         }
     }
 
@@ -486,6 +513,7 @@ mod tests {
             tokenizer_path: PathBuf::from("/nonexistent/tokenizer.json"),
             k_in: 50,
             intra_threads: 4,
+            max_seq_len: 512,
         };
         let err = CrossEncoderReranker::new(&cfg).expect_err("must error");
         match err {
@@ -524,5 +552,54 @@ mod tests {
         let text = extract_text(&r);
         assert!(text.contains("TitleX"));
         assert!(text.contains("SummaryY"));
+    }
+
+    // -- ISS-237: 512-token truncation ---------------------------------------
+
+    /// AC-1: a candidate whose tokenized concat far exceeds the model's
+    /// 512-token position table must SCORE (doc-side truncated), not
+    /// hard-error with the "512 by N" broadcast failure that killed 8
+    /// conv-44 queries' rerank (mcr-t7 STAMP 20260618T195634Z).
+    #[test]
+    fn long_candidate_scores_instead_of_erroring() {
+        let Some(cfg) = require_model() else { return };
+        let r = CrossEncoderReranker::new(&cfg).expect("load");
+
+        // ~2200+ tokens of timeline-chain-like text — mirrors the
+        // synthesized chains that triggered the overflow.
+        let long_doc = (0..400)
+            .map(|i| format!("2023-05-{:02} — event number {i} happened at the park;", (i % 28) + 1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let candidates = vec![
+            mk_memory("long", &long_doc, 0.9),
+            mk_memory("short", "Paris is the capital of France.", 0.5),
+        ];
+
+        let out = r
+            .rerank("What is the capital of France?", &candidates)
+            .expect("ISS-237: long candidate must not error the rerank");
+        assert_eq!(out.len(), 2, "no drops");
+    }
+
+    /// AC-3: short candidates (well under the 512 budget) must score
+    /// byte-identically with truncation configured — the guard only
+    /// changes behavior for over-budget docs.
+    #[test]
+    fn short_candidates_score_identically_with_truncation() {
+        let Some(cfg) = require_model() else { return };
+        let r = CrossEncoderReranker::new(&cfg).expect("load");
+
+        let q = "What is the capital of France?";
+        let doc = "Paris is the capital and most populous city of France.";
+        // score_pair is deterministic (same session, same input); the
+        // truncation params must be a no-op for an under-budget pair.
+        // We can't construct a pre-fix reranker (truncation is now always
+        // installed), so lock determinism + sane range instead: identical
+        // repeated scores, in (0,1), and clearly relevant (>0.5).
+        let s1 = r.score_pair(q, doc).expect("score 1");
+        let s2 = r.score_pair(q, doc).expect("score 2");
+        assert_eq!(s1, s2, "deterministic under truncation config");
+        assert!(s1 > 0.5, "relevant pair should score high, got {s1}");
     }
 }

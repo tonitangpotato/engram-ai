@@ -75,6 +75,18 @@ pub struct TopicDiscovery {
     edge_threshold: f64,
     /// Maximum number of nearest neighbors per node (ANN mode only).
     top_k: usize,
+    /// ISS-078 — cluster-collapse guard. A discovered community covering
+    /// more than this fraction of the input memories is rejected: on a
+    /// homogeneous corpus Infomap can collapse (nearly) everything into one
+    /// super-community, which then becomes a topic that matches every query
+    /// and crowds out others (ISS-106/RUN-0026 regressed LoCoMo J
+    /// 0.559→0.342 this way). `1.0` disables the guard. Default: `0.5`.
+    max_cluster_coverage: f64,
+    /// ISS-078 — minimum input size before the coverage guard applies. Below
+    /// this many memories a single community legitimately covers most of the
+    /// corpus (small namespaces are not the homogeneous-collapse pathology),
+    /// so the guard is disabled. Default: `20`.
+    cluster_guard_min_run: usize,
 }
 
 impl TopicDiscovery {
@@ -89,7 +101,27 @@ impl TopicDiscovery {
             overlap_threshold: 0.3,
             edge_threshold: 0.4,
             top_k: DEFAULT_TOP_K,
+            max_cluster_coverage: 0.5,
+            cluster_guard_min_run: 20,
         }
+    }
+
+    /// Override the ISS-078 cluster-collapse guard coverage fraction.
+    ///
+    /// A community covering more than `coverage` of the input memories is
+    /// rejected as a super-cluster (corpus restated, not a theme). Pass
+    /// `1.0` to disable the guard.
+    pub fn with_max_cluster_coverage(mut self, coverage: f64) -> Self {
+        self.max_cluster_coverage = coverage;
+        self
+    }
+
+    /// Override the ISS-078 guard's minimum-input floor. The coverage guard
+    /// only applies once the input has at least `min_run` memories; smaller
+    /// runs are never guarded (a single legitimate topic can cover them).
+    pub fn with_cluster_guard_min_run(mut self, min_run: usize) -> Self {
+        self.cluster_guard_min_run = min_run;
+        self
     }
 
     /// Create a TopicDiscovery with a custom edge threshold.
@@ -262,6 +294,27 @@ impl TopicDiscovery {
 
         for member_indices in modules.values() {
             if member_indices.len() < self.min_cluster_size {
+                continue;
+            }
+
+            // ISS-078 cluster-collapse guard: reject a community that
+            // swallows more than `max_cluster_coverage` of the input. On a
+            // homogeneous corpus Infomap can collapse everything into one
+            // super-community; compiling it into a topic makes it match every
+            // query and crowd out others (ISS-106/RUN-0026, J 0.559→0.342).
+            // `>= 1.0` disables. `n > 0` here (guarded by `memories.len() < 2`
+            // early-return in `discover`).
+            if self.max_cluster_coverage < 1.0
+                && n >= self.cluster_guard_min_run
+                && (member_indices.len() as f64) > self.max_cluster_coverage * n as f64
+            {
+                log::info!(
+                    "TopicDiscovery: skipping super-community of {} of {} memories \
+                     (> {:.0}% coverage guard)",
+                    member_indices.len(),
+                    n,
+                    self.max_cluster_coverage * 100.0,
+                );
                 continue;
             }
 
@@ -586,6 +639,88 @@ mod tests {
         let candidates = discovery.discover(&memories);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].memories.len(), 3);
+    }
+
+    #[test]
+    fn iss078_super_community_is_rejected_by_coverage_guard() {
+        // 24 near-identical memories (above the 20 floor) → Infomap collapses
+        // them into ONE community covering 100% of the input. With the
+        // default 0.5 guard this super-community is rejected → zero topic
+        // candidates (the corpus restated, not a theme — ISS-106/RUN-0026).
+        let memories: Vec<(String, Vec<f32>)> = (0..24)
+            .map(|i| {
+                // Tiny per-item jitter keeps ids distinct but cosine ≈ 1.0,
+                // so every pair is above the edge threshold → one community.
+                let j = i as f32 * 0.0005;
+                (format!("m{i}"), vec![1.0 - j, j, 0.0])
+            })
+            .collect();
+
+        let guarded = TopicDiscovery::new(2).with_edge_threshold(0.3);
+        assert!(
+            guarded.discover(&memories).is_empty(),
+            "a community covering 100% of a large corpus must be rejected by the guard"
+        );
+
+        // Disabling the guard (coverage = 1.0) restores the pre-guard
+        // behavior: the super-community IS emitted as a candidate.
+        let unguarded = TopicDiscovery::new(2)
+            .with_edge_threshold(0.3)
+            .with_max_cluster_coverage(1.0);
+        let candidates = unguarded.discover(&memories);
+        assert_eq!(
+            candidates.len(),
+            1,
+            "with the guard disabled the full-corpus community is emitted; got {candidates:?}"
+        );
+        assert_eq!(candidates[0].memories.len(), 24);
+    }
+
+    #[test]
+    fn iss078_small_corpus_not_punished_by_guard() {
+        // A small run (below the 20-memory floor) forming one full-coverage
+        // community is legitimate and must NOT be guarded — this is the
+        // false-positive the floor exists to prevent.
+        let memories: Vec<(String, Vec<f32>)> = (0..5)
+            .map(|i| {
+                let j = i as f32 * 0.001;
+                (format!("m{i}"), vec![1.0 - j, j, 0.0])
+            })
+            .collect();
+
+        let discovery = TopicDiscovery::new(2).with_edge_threshold(0.3);
+        let candidates = discovery.discover(&memories);
+        assert_eq!(
+            candidates.len(),
+            1,
+            "a small single-topic corpus must survive the guard; got {candidates:?}"
+        );
+        assert_eq!(candidates[0].memories.len(), 5);
+    }
+
+    #[test]
+    fn iss078_balanced_communities_survive_coverage_guard() {
+        // Two well-separated clusters of 12 each (24 total, above the floor).
+        // Each community covers 50% — at (not over) the boundary → both
+        // survive the strict `>` guard. Proves the guard does not fire on a
+        // healthy split even when the run is large enough to be guarded.
+        let mut memories: Vec<(String, Vec<f32>)> = Vec::new();
+        for i in 0..12 {
+            let j = i as f32 * 0.001;
+            memories.push((format!("a{i}"), vec![1.0 - j, j, 0.0]));
+        }
+        for i in 0..12 {
+            let j = i as f32 * 0.001;
+            memories.push((format!("b{i}"), vec![j, 1.0 - j, 0.0]));
+        }
+
+        let discovery = TopicDiscovery::new(3).with_edge_threshold(0.3);
+        let candidates = discovery.discover(&memories);
+        assert_eq!(
+            candidates.len(),
+            2,
+            "two 50%-coverage communities must both survive the guard; got {candidates:?}"
+        );
     }
 
     #[test]

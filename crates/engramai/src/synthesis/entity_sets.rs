@@ -23,6 +23,7 @@
 //! `GROUP BY (subject, predicate)` yields one blob, not answerable sets. Only
 //! an LLM can separate genuine co-members from relational/event fragments.
 
+use crate::embeddings::EmbeddingProvider;
 use crate::storage::{EntitySetCandidate, Storage};
 use crate::synthesis::types::{SynthesisConfig, SynthesisLlmProvider};
 use serde::Deserialize;
@@ -40,6 +41,10 @@ pub struct EntitySetSettings {
     pub max_objects_per_entity: usize,
     /// Minimum members for an emitted set (a 1-item "set" is not a list answer).
     pub min_set_members: usize,
+    /// Member-Jaccard threshold above which two sets for the same entity are
+    /// merged into one canonical attribute-set (FIX B). Subset relationships
+    /// always merge regardless of this value.
+    pub merge_jaccard: f64,
     /// Importance assigned to emitted set-memories.
     pub set_memory_importance: f64,
     /// Max entities processed per run (bounds LLM cost).
@@ -54,6 +59,7 @@ impl Default for EntitySetSettings {
             min_objects: 3,
             max_objects_per_entity: 60,
             min_set_members: 2,
+            merge_jaccard: 0.34,
             set_memory_importance: 0.85,
             max_entities_per_run: 32,
         }
@@ -67,6 +73,15 @@ pub struct EntitySetReport {
     pub entities_bucketed: usize,
     pub set_memories_written: usize,
     pub set_memories_updated: usize,
+    /// Set-memories successfully linked to their subject entity in the
+    /// memory↔entity graph (ISS-201 lever-(b) FIX A) — these earn a
+    /// `graph_score` in fusion.
+    pub set_memories_linked: usize,
+    /// Set-memories whose graph link was skipped: the subject entity had no
+    /// `graph_entities` row (FK guard) or a non-UUID id. The set-memory still
+    /// exists and competes on the vector/text channels, just without a graph
+    /// score.
+    pub set_memories_link_skipped: usize,
     pub llm_calls: usize,
     pub errors: Vec<String>,
 }
@@ -107,7 +122,10 @@ pub fn build_bucketing_prompt(candidate: &EntitySetCandidate) -> String {
          4. Only emit a set if it has 2 or more genuine members. If nothing forms a clean \
          set, return {\"sets\": []}.\n\
          5. Use a short lowercase plural noun for each label (\"pets\", \"hobbies\", \
-         \"instruments\", \"visited places\").\n\n",
+         \"instruments\", \"visited places\").\n\
+         6. Emit AT MOST ONE set per attribute. Do NOT split one attribute across \
+         near-synonym labels (e.g. never emit both \"activities\" and \"hobbies\", or both \
+         \"pets\" and \"animals\" — pick the single best label and merge their members).\n\n",
     );
     p.push_str(&format!("SUBJECT: {}\n\n", candidate.entity_name));
     p.push_str("FACTS (predicate -> object):\n");
@@ -204,6 +222,152 @@ pub fn set_memory_id(entity_id: &str, label: &str) -> String {
     format!("eset-{:016x}", h.finish())
 }
 
+/// Map a free-form attribute label to a canonical attribute bucket so that
+/// synonym labels collapse even when their member lists are disjoint
+/// (FIX B). Returns `None` for labels with no known synonym — those only
+/// merge via member overlap.
+///
+/// The Haiku bucketer partitions one real attribute under near-synonym labels
+/// ("activities" vs "hobbies", "pets" vs "animals"), sometimes with *zero*
+/// shared members. Member-Jaccard cannot catch that; an explicit synonym map
+/// can. Kept small and high-precision — only labels that are genuinely the
+/// same enumeration question.
+fn canonical_attribute(label: &str) -> Option<&'static str> {
+    let l = label.trim().to_lowercase();
+    let l = l.strip_suffix('s').unwrap_or(&l); // crude singularize for matching
+    match l {
+        "hobbie" | "hobby" | "activitie" | "activity" | "interest" | "pastime"
+        | "leisure activitie" | "recreation" => Some("hobbies"),
+        "pet" | "animal" | "companion animal" => Some("pets"),
+        "instrument" | "musical instrument" => Some("instruments"),
+        "place" | "visited place" | "location" | "place visited" | "travel destination"
+        | "destination" | "trip" => Some("visited places"),
+        "food" | "favorite food" | "favourite food" | "dish" | "cuisine" => Some("foods"),
+        "sport" | "athletic activitie" => Some("sports"),
+        "skill" | "ability" | "talent" => Some("skills"),
+        _ => None,
+    }
+}
+
+/// Consolidate an entity's LLM-bucketed sets into one canonical set per
+/// attribute (ISS-201 lever-(b) FIX B, 2026-06-16).
+///
+/// The Haiku bucketer is non-deterministic and routinely emits *overlapping*
+/// sets for one entity — e.g. Melanie split into `activities` {charity,
+/// pottery} and `hobbies` {painting, swimming}. Two set-memories that answer
+/// the same enumeration question compete on cosine; the wrong/partial one can
+/// outrank the right one and bury it (the q15 regression). Trusting the prompt
+/// alone is not enough — the merge must be deterministic regardless of what the
+/// model returns.
+///
+/// Algorithm (order-preserving, deterministic):
+/// 1. Normalize each set's members (lowercase key, original surface kept).
+/// 2. Greedily merge any two sets that are the same attribute, detected by
+///    EITHER: a shared canonical-attribute label (synonym map), OR
+///    member-Jaccard ≥ `merge_jaccard`, OR one set's members ⊆ the other's
+///    (subsumption). The surviving set takes the union of members; the label
+///    is the canonical attribute name when known, else the larger
+///    contributor's label (ties → shorter, then lexicographically first).
+/// 3. Repeat to a fixed point so transitive overlaps collapse.
+///
+/// Member surface forms are preserved from the *first* set that introduced
+/// them (the input order is the LLM's emission order).
+fn consolidate_sets(sets: Vec<BucketedSetOut>, merge_jaccard: f64) -> Vec<BucketedSetOut> {
+    // Working representation: (label, ordered surface members, lowercase key set).
+    let mut groups: Vec<(String, Vec<String>, std::collections::HashSet<String>)> = sets
+        .into_iter()
+        .filter(|s| !s.members.is_empty())
+        .map(|s| {
+            let keys: std::collections::HashSet<String> =
+                s.members.iter().map(|m| m.to_lowercase()).collect();
+            (s.label, s.members, keys)
+        })
+        .collect();
+
+    let should_merge = |la: &str,
+                        a: &std::collections::HashSet<String>,
+                        lb: &str,
+                        b: &std::collections::HashSet<String>|
+     -> bool {
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        // Synonym labels → same attribute even with disjoint members.
+        if let (Some(ca), Some(cb)) = (canonical_attribute(la), canonical_attribute(lb)) {
+            if ca == cb {
+                return true;
+            }
+        }
+        let inter = a.intersection(b).count();
+        if inter == 0 {
+            return false;
+        }
+        // Subsumption: one is a subset of the other → same attribute.
+        if inter == a.len() || inter == b.len() {
+            return true;
+        }
+        let union = a.len() + b.len() - inter;
+        (inter as f64 / union as f64) >= merge_jaccard
+    };
+
+    // Pick the canonical label between two merge partners. A known canonical
+    // attribute name always wins over a free-form label so synonym groups
+    // resolve to a stable, query-matchable name.
+    let pick_label = |la: &str, ma: usize, lb: &str, mb: usize| -> String {
+        if let Some(c) = canonical_attribute(la).or_else(|| canonical_attribute(lb)) {
+            return c.to_string();
+        }
+        match ma.cmp(&mb) {
+            std::cmp::Ordering::Greater => la.to_string(),
+            std::cmp::Ordering::Less => lb.to_string(),
+            std::cmp::Ordering::Equal => match la.len().cmp(&lb.len()) {
+                std::cmp::Ordering::Less => la.to_string(),
+                std::cmp::Ordering::Greater => lb.to_string(),
+                std::cmp::Ordering::Equal => {
+                    if la <= lb {
+                        la.to_string()
+                    } else {
+                        lb.to_string()
+                    }
+                }
+            },
+        }
+    };
+
+    // Fixed-point greedy merge.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        'outer: for i in 0..groups.len() {
+            for j in (i + 1)..groups.len() {
+                if should_merge(&groups[i].0, &groups[i].2, &groups[j].0, &groups[j].2) {
+                    let (li, mi) = (groups[i].0.clone(), groups[i].1.len());
+                    let (lj, mj) = (groups[j].0.clone(), groups[j].1.len());
+                    let label = pick_label(&li, mi, &lj, mj);
+                    // Union members preserving order: i's first, then j's new.
+                    let mut members = groups[i].1.clone();
+                    let mut keys = groups[i].2.clone();
+                    for m in &groups[j].1 {
+                        let k = m.to_lowercase();
+                        if keys.insert(k) {
+                            members.push(m.clone());
+                        }
+                    }
+                    groups[i] = (label, members, keys);
+                    groups.remove(j);
+                    changed = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|(label, members, _)| BucketedSetOut { label, members })
+        .collect()
+}
+
 /// Run the entity-set synthesis pass: gather candidates, LLM-bucket each, emit
 /// (or update) one set-memory per qualifying attribute-set.
 pub fn synthesize_entity_sets(
@@ -212,6 +376,7 @@ pub fn synthesize_entity_sets(
     settings: &EntitySetSettings,
     provider: &dyn SynthesisLlmProvider,
     synth_config: &SynthesisConfig,
+    embedder: Option<&EmbeddingProvider>,
 ) -> Result<EntitySetReport, Box<dyn std::error::Error>> {
     let mut report = EntitySetReport::default();
     if !settings.enabled {
@@ -251,6 +416,11 @@ pub fn synthesize_entity_sets(
         };
         report.entities_bucketed += 1;
 
+        // FIX B (ISS-201 lever-(b), 2026-06-16): merge overlapping/synonym sets
+        // into one canonical set per attribute before emission, so two
+        // set-memories never compete for the same enumeration query.
+        let sets = consolidate_sets(sets, settings.merge_jaccard);
+
         for set in sets {
             // Keep only members that actually appear in the candidate's objects
             // (defends against rule-3 violations / hallucinated members).
@@ -289,6 +459,52 @@ pub fn synthesize_entity_sets(
                         report.set_memories_updated += 1;
                     } else {
                         report.set_memories_written += 1;
+                    }
+                    // ROOT FIX (ISS-201 lever-(b), 2026-06-16): the set-memory
+                    // row alone is invisible to vector recall — the primary
+                    // retrieval channel JOINs against node_embeddings /
+                    // memory_embeddings, so a row with no embedding can never
+                    // enter the vector candidate pool (only weak BM25 could
+                    // surface it). Embed the set-memory content and store it
+                    // through the same path the add pipeline uses, so the
+                    // synthesized set actually competes in top-K. Degrade
+                    // gracefully if no embedder is wired (FTS-only).
+                    if let Some(emb) = embedder {
+                        match emb.embed(&content) {
+                            Ok(vector) => {
+                                let model = emb.config().model_id();
+                                let dims = emb.config().dimensions;
+                                if let Err(e) = storage.store_embedding(&id, &vector, &model, dims)
+                                {
+                                    report.errors.push(format!(
+                                        "embed-store {}/{}: {e}",
+                                        cand.entity_name, set.label
+                                    ));
+                                }
+                            }
+                            Err(e) => report
+                                .errors
+                                .push(format!("embed {}/{}: {e}", cand.entity_name, set.label)),
+                        }
+                    }
+
+                    // ROOT FIX (ISS-201 lever-(b) FIX A, 2026-06-16): give the
+                    // set-memory a graph edge to its subject entity so it earns
+                    // a graph_score in fusion. Without this, the set-memory's
+                    // graph_score is 0.0 and FACTUAL_REWEIGHT's 0.30 graph
+                    // channel buries it below dated facts despite it winning
+                    // the vector channel (cosine #1). Linking it as a 0-hop
+                    // mention makes graph_score(hops=0) = 1.0, carrying its
+                    // already-top cosine into top-K. `entity_id` is the
+                    // canonical UUIDv5 node id; the helper parses + FK-guards
+                    // and degrades to a skip (not an error) on absence.
+                    match storage.link_set_memory_to_entity(&id, &cand.entity_id, namespace) {
+                        Ok(true) => report.set_memories_linked += 1,
+                        Ok(false) => report.set_memories_link_skipped += 1,
+                        Err(e) => report.errors.push(format!(
+                            "graph-link {}/{}: {e}",
+                            cand.entity_name, set.label
+                        )),
                     }
                 }
                 Err(e) => report
@@ -399,5 +615,132 @@ mod tests {
         let j = extract_json_object(raw).unwrap();
         assert!(j.starts_with('{') && j.ends_with('}'));
         assert!(serde_json::from_str::<BucketingResponse>(&j).is_ok());
+    }
+
+    // ---- FIX B (ISS-201 lever-(b)): set consolidation ----
+
+    fn bset(label: &str, members: &[&str]) -> BucketedSetOut {
+        BucketedSetOut {
+            label: label.to_string(),
+            members: members.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn canonical_attribute_collapses_synonyms() {
+        assert_eq!(canonical_attribute("activities"), Some("hobbies"));
+        assert_eq!(canonical_attribute("hobbies"), Some("hobbies"));
+        assert_eq!(canonical_attribute("interests"), Some("hobbies"));
+        assert_eq!(canonical_attribute("animals"), Some("pets"));
+        assert_eq!(
+            canonical_attribute("travel destinations"),
+            Some("visited places")
+        );
+        assert_eq!(canonical_attribute("favorite foods"), Some("foods"));
+        // Unknown labels stay distinct.
+        assert_eq!(canonical_attribute("paintings"), None);
+        assert_eq!(canonical_attribute("emotions"), None);
+    }
+
+    #[test]
+    fn consolidate_merges_synonym_labels_with_disjoint_members() {
+        // The exact Melanie regression: two disjoint sets that are the same
+        // attribute under synonym labels. Must collapse into one canonical set.
+        let out = consolidate_sets(
+            vec![
+                bset("activities", &["charity", "pottery"]),
+                bset("hobbies", &["painting", "swimming"]),
+            ],
+            0.34,
+        );
+        assert_eq!(out.len(), 1, "synonym sets must merge into one");
+        assert_eq!(out[0].label, "hobbies"); // canonical name wins
+        assert_eq!(
+            out[0].members,
+            vec!["charity", "pottery", "painting", "swimming"]
+        );
+    }
+
+    #[test]
+    fn consolidate_merges_on_member_overlap() {
+        // No synonym label, but heavy member overlap → same attribute.
+        let out = consolidate_sets(
+            vec![
+                bset("things she does", &["yoga", "running", "reading"]),
+                bset("pastimes", &["running", "reading", "knitting"]),
+            ],
+            0.34,
+        );
+        assert_eq!(out.len(), 1);
+        // 2 shared of 4 union = 0.5 ≥ 0.34 → merge. Label: "pastimes" is a
+        // known synonym → canonical "hobbies".
+        assert_eq!(out[0].label, "hobbies");
+        assert_eq!(
+            out[0].members,
+            vec!["yoga", "running", "reading", "knitting"]
+        );
+    }
+
+    #[test]
+    fn consolidate_merges_subset() {
+        let out = consolidate_sets(
+            vec![
+                bset("pets", &["Pepper", "Precious", "Panda"]),
+                bset("dogs", &["Pepper", "Panda"]), // subset
+            ],
+            0.99, // even with an impossible jaccard, subset still merges
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].members, vec!["Pepper", "Precious", "Panda"]);
+    }
+
+    #[test]
+    fn consolidate_keeps_genuinely_distinct_sets() {
+        let out = consolidate_sets(
+            vec![
+                bset("pets", &["Pepper", "Panda"]),
+                bset("instruments", &["violin", "piano"]),
+            ],
+            0.34,
+        );
+        assert_eq!(out.len(), 2, "distinct attributes must not merge");
+    }
+
+    #[test]
+    fn consolidate_collapses_transitive_overlap() {
+        // A↔B overlap, B↔C overlap, A↔C disjoint → all three collapse via
+        // fixed-point iteration. Each pair shares 2 of 3 union members
+        // (jaccard 0.67 ≥ 0.34) so transitivity, not synonyms, drives the merge.
+        let out = consolidate_sets(
+            vec![
+                bset("a", &["x", "y", "z"]),
+                bset("b", &["y", "z", "w"]),
+                bset("c", &["w", "v", "z"]),
+            ],
+            0.34,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].members, vec!["x", "y", "z", "w", "v"]);
+    }
+
+    #[test]
+    fn consolidate_dedups_members_case_insensitively() {
+        let out = consolidate_sets(
+            vec![
+                bset("hobbies", &["Painting", "Pottery"]),
+                bset("activities", &["painting", "hiking"]),
+            ],
+            0.34,
+        );
+        assert_eq!(out.len(), 1);
+        // "painting" dup dropped, original surface "Painting" kept.
+        assert_eq!(out[0].members, vec!["Painting", "Pottery", "hiking"]);
+    }
+
+    #[test]
+    fn consolidate_empty_and_singleton_passthrough() {
+        assert!(consolidate_sets(vec![], 0.34).is_empty());
+        let out = consolidate_sets(vec![bset("pets", &["Pepper"])], 0.34);
+        assert_eq!(out.len(), 1);
     }
 }

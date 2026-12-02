@@ -1,6 +1,6 @@
 //! # IronClaw-Engram: Neuroscience-Grounded Memory for IronClaw Agents
 //!
-//! IronClaw-Engram is a Rust port of [Engram](https://github.com/tonitangpotato/engram-ai),
+//! IronClaw-Engram is a Rust port of [Engram](https://github.com/<project>/engram-ai),
 //! a memory system for AI agents based on cognitive science models, optimized for
 //! integration with [IronClaw](https://github.com/nearai/ironclaw).
 //!
@@ -22,7 +22,7 @@
 //!
 //! // Store memories
 //! mem.add(
-//!     "potato prefers action over discussion",
+//!     "alice prefers action over discussion",
 //!     MemoryType::Relational,
 //!     Some(0.7),
 //!     None,
@@ -30,7 +30,7 @@
 //! )?;
 //!
 //! // Recall with ACT-R activation
-//! let results = mem.recall("what does potato prefer?", 5, None, None)?;
+//! let results = mem.recall("what does alice prefer?", 5, None, None)?;
 //! for r in results {
 //!     println!("[{}] {}", r.confidence_label, r.record.content);
 //! }
@@ -100,6 +100,7 @@ pub mod dimensions;
 pub mod embeddings;
 pub mod enriched;
 pub mod entities;
+pub mod event_identity;
 pub mod extractor;
 pub mod graph;
 pub mod hybrid_search;
@@ -114,12 +115,15 @@ pub mod models;
 pub mod promotion;
 pub mod query_classifier;
 pub mod resolution;
+pub mod retag;
 pub mod retrieval;
 pub mod session_wm;
 pub mod storage;
 pub mod store_api;
 pub mod substrate;
 pub mod synthesis;
+pub mod remember;
+pub mod auto_config;
 pub mod temporal_dim;
 pub mod temporal_grounding;
 pub mod triple;
@@ -138,6 +142,7 @@ pub use bus::{
 // Backward-compat aliases
 pub use bus::{EmotionalBus, EmotionalTrend};
 pub use config::MemoryConfig;
+pub use remember::{RememberOptions, RememberOutcome, RememberSkip};
 pub use config::TripleConfig;
 pub use embeddings::{EmbeddingConfig, EmbeddingError, EmbeddingProvider};
 pub use extractor::{
@@ -146,6 +151,7 @@ pub use extractor::{
 };
 pub use memory::{is_insight, Memory, SleepReport};
 pub use storage::EmbeddingStats;
+pub use storage::AccessSource;
 pub use storage::EntityRecord;
 pub use type_weights::{infer_type_weights, TypeWeights};
 pub use types::{
@@ -158,8 +164,8 @@ pub use write_stats::{CountingSink, EventSink, NoopSink, SharedSink, StoreEvent,
 // Re-export new modules
 pub use anomaly::{AnomalyResult, Baseline, BaselineTracker};
 pub use confidence::{
-    confidence_detail, confidence_label, confidence_score, content_reliability, retrieval_salience,
-    ConfidenceDetail,
+    aggregate_metacog, confidence_detail, confidence_label, confidence_score, content_reliability,
+    retrieval_salience, ConfidenceDetail, MetacogAdvice, MetacogSignal,
 };
 pub use hybrid_search::{
     adaptive_hybrid_search, hybrid_search, reciprocal_rank_fusion, HybridSearchOpts,

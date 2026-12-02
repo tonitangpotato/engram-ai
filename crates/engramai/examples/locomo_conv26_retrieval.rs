@@ -19,9 +19,9 @@
 //! # Usage
 //! ```bash
 //! cargo run --example locomo_conv26_retrieval --release -- \
-//!   --db /Users/potato/clawd/projects/engram/.gid/issues/_smoke-locomo-2026-04-27/locomo-conv26-s1-3-postd991715.db \
-//!   --graph-db /Users/potato/clawd/projects/engram/.gid/issues/_smoke-locomo-2026-04-27/locomo-conv26-s1-3-postd991715.graph.db \
-//!   --dataset /Users/potato/clawd/projects/cogmembench/datasets/locomo/data/locomo10.json \
+//!   --db ~/projects/engram/.gid/issues/_smoke-locomo-2026-04-27/locomo-conv26-s1-3-postd991715.db \
+//!   --graph-db ~/projects/engram/.gid/issues/_smoke-locomo-2026-04-27/locomo-conv26-s1-3-postd991715.graph.db \
+//!   --dataset ~/projects/cogmembench/datasets/locomo/data/locomo10.json \
 //!   --max-session 3 \
 //!   --limit 5 \
 //!   --ns conv26

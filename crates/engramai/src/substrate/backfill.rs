@@ -198,6 +198,25 @@ pub fn backfill_memories_to_nodes(
     let run_id = Uuid::new_v4().to_string();
     let started_at = utc_now_f64();
 
+    // ISS-234 Class-D: this backfill's whole purpose is to read the legacy
+    // `memories` table. Post-T39 (table dropped) there is nothing to
+    // backfill — return an empty completed run instead of erroring.
+    let has_memories: bool = storage.conn().query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='memories'",
+        [],
+        |row| row.get::<_, i64>(0).map(|n| n > 0),
+    )?;
+    if !has_memories {
+        return Ok(BackfillRun {
+            run_id,
+            legacy_table: "memories".to_string(),
+            rows_read: 0,
+            rows_inserted: 0,
+            rows_skipped_existing: 0,
+            rows_failed: 0,
+        });
+    }
+
     let notes = json!({
         "namespace_filter": namespace,
         "driver": "backfill_memories_to_nodes",
@@ -1791,7 +1810,7 @@ mod t23_helpers_tests {
 // edges be canonicalized to `(min, max)` — one unified row per
 // (canonical pair, signal_source).
 //
-// Production data analysis (2026-05-13, /Users/potato/rustclaw/engram-memory.db):
+// Production data analysis (2026-05-13, a production engram-memory.db):
 //
 //   * 43,346 total rows
 //   * 43,227 distinct canonical pairs

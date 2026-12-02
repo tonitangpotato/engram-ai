@@ -87,12 +87,38 @@ pub struct FusionWeights {
     /// older reproducibility records still deserialize.
     #[serde(default)]
     pub ppr: f64,
+    /// Weight on `dimension_affinity` (ISS-183 — memory-type/dimension
+    /// routing channel). `0.0` in every locked plan literal (channel inert
+    /// by default = byte-identical). Enabled per-run via
+    /// `FusionConfig::dimension_weight` / `GraphQuery::dimension_weight_
+    /// override`; the eval (design §A.2.2) decides which plans benefit.
+    /// Serde-defaults to `0.0` so older reproducibility records deserialize.
+    #[serde(default)]
+    pub dimension: f64,
+    /// Weight on `reliability_score` (ISS-185 loop B — metacognitive
+    /// source-reliability channel). `0.0` in every locked plan literal
+    /// (inert = byte-identical). Enabled per-run via
+    /// `FusionConfig::reliability_weight` / `GraphQuery::
+    /// with_reliability_weight`. Unlike `dimension`, reliability is a
+    /// per-memory intrinsic property (not classifier-intent-keyed), so it
+    /// does not inherit the intent-collapse that sank the dimension channel.
+    /// Serde-defaults to `0.0` so older records deserialize.
+    #[serde(default)]
+    pub reliability: f64,
 }
 
 impl FusionWeights {
     /// Sum of all weights (must be `1.0` for a well-formed plan).
     pub fn sum(&self) -> f64 {
-        self.text + self.vector + self.graph + self.recency + self.actr + self.affect + self.ppr
+        self.text
+            + self.vector
+            + self.graph
+            + self.recency
+            + self.actr
+            + self.affect
+            + self.ppr
+            + self.dimension
+            + self.reliability
     }
 }
 
@@ -250,6 +276,20 @@ pub struct FusionConfig {
     /// `GraphQuery::with_ppr_weight` / `ENGRAM_BENCH_PPR_WEIGHT`.
     #[serde(default = "default_ppr_weight")]
     pub ppr_weight: f64,
+    /// ISS-183 — dimension/memory-type routing weight. When `0.0` (default)
+    /// `SubScores::dimension_affinity` is never populated and fusion is
+    /// byte-identical to the pre-ISS-183 pipeline. Carved proportionally
+    /// from the other channels at runtime (same mechanism as `ppr_weight`),
+    /// so the locked matrix is never re-baked. Flip via
+    /// `GraphQuery::with_dimension_weight` / `ENGRAM_BENCH_DIMENSION_WEIGHT`.
+    #[serde(default = "default_dimension_weight")]
+    pub dimension_weight: f64,
+    /// ISS-185 — metacognitive source-reliability weight. `0.0` (default)
+    /// → `SubScores::reliability_score` never populated, byte-identical.
+    /// Carved proportionally (same as ppr/dimension). Flip via
+    /// `GraphQuery::with_reliability_weight` / `ENGRAM_BENCH_RELIABILITY_WEIGHT`.
+    #[serde(default = "default_reliability_weight")]
+    pub reliability_weight: f64,
     /// Semantic version pin — bumped on weight changes.
     pub version: &'static str,
 }
@@ -294,6 +334,29 @@ fn default_populate_embeddings_for_diversity() -> bool {
     false
 }
 
+/// ISS-183 — dimension/memory-type routing affinity.
+///
+/// v1 binary form: `1.0` when the candidate's `memory_type` is in the set
+/// the query intent expects, else `0.0`. The mapping (design §C.2, fixed at
+/// review): Factual→{Factual,Causal,Opinion}, Episodic→{Episodic},
+/// Affective→{Emotional}, Abstract→{Relational,Causal}. Hybrid has no
+/// filter (returns `1.0` — inert, since Hybrid short-circuits combine anyway).
+fn dimension_affinity(intent: Intent, memory_type: crate::types::MemoryType) -> f64 {
+    use crate::types::MemoryType as M;
+    let expected: &[M] = match intent {
+        Intent::Factual => &[M::Factual, M::Causal, M::Opinion],
+        Intent::Episodic => &[M::Episodic],
+        Intent::Affective => &[M::Emotional],
+        Intent::Abstract => &[M::Relational, M::Causal],
+        Intent::Hybrid => return 1.0,
+    };
+    if expected.contains(&memory_type) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
 /// Serde default for [`FusionConfig::ppr_weight`] (ISS-221).
 ///
 /// Defaults to `0.0` — the PPR channel is inert and fusion output is
@@ -302,6 +365,21 @@ fn default_populate_embeddings_for_diversity() -> bool {
 /// `ENGRAM_BENCH_PPR_WEIGHT` to A/B the channel without re-baking
 /// `FusionConfig::locked()`.
 fn default_ppr_weight() -> f64 {
+    0.0
+}
+
+/// Serde default for [`FusionConfig::dimension_weight`] (ISS-183). `0.0` —
+/// the dimension channel is inert and fusion is byte-identical to the
+/// pre-ISS-183 pipeline. Flipped via `GraphQuery::with_dimension_weight` /
+/// `ENGRAM_BENCH_DIMENSION_WEIGHT` to A/B without re-baking `locked()`.
+fn default_dimension_weight() -> f64 {
+    0.0
+}
+
+/// Serde default for [`FusionConfig::reliability_weight`] (ISS-185). `0.0` —
+/// the reliability channel is inert and fusion is byte-identical. Flipped
+/// via `GraphQuery::with_reliability_weight` / `ENGRAM_BENCH_RELIABILITY_WEIGHT`.
+fn default_reliability_weight() -> f64 {
     0.0
 }
 
@@ -321,6 +399,8 @@ impl FusionConfig {
             actr: 0.0,
             affect: 0.0,
             ppr: 0.0,
+            dimension: 0.0,
+            reliability: 0.0,
         };
 
         // Episodic: 0.55 text + 0.30 recency + 0.15 graph
@@ -332,6 +412,8 @@ impl FusionConfig {
             actr: 0.0,
             affect: 0.0,
             ppr: 0.0,
+            dimension: 0.0,
+            reliability: 0.0,
         };
 
         // Abstract: 0.60 text + 0.25 actr + 0.15 source_coverage (≈recency)
@@ -343,6 +425,8 @@ impl FusionConfig {
             actr: 0.25,
             affect: 0.0,
             ppr: 0.0,
+            dimension: 0.0,
+            reliability: 0.0,
         };
 
         // Affective: 0.50 text + 0.35 affect + 0.15 recency
@@ -354,6 +438,8 @@ impl FusionConfig {
             actr: 0.0,
             affect: 0.35,
             ppr: 0.0,
+            dimension: 0.0,
+            reliability: 0.0,
         };
 
         // Hybrid: weights unused (RRF), but must sum to 1.0 to satisfy
@@ -366,6 +452,8 @@ impl FusionConfig {
             actr: 0.0,
             affect: 0.0,
             ppr: 0.0,
+            dimension: 0.0,
+            reliability: 0.0,
         };
 
         FusionConfig {
@@ -383,6 +471,8 @@ impl FusionConfig {
             factual_reweight: default_factual_reweight(),
             populate_embeddings_for_diversity: default_populate_embeddings_for_diversity(),
             ppr_weight: default_ppr_weight(),
+            dimension_weight: default_dimension_weight(),
+            reliability_weight: default_reliability_weight(),
             version: "v0.3.0-locked-r3",
         }
     }
@@ -421,7 +511,7 @@ pub fn combine(intent: Intent, sub: &SubScores, weights: &FusionWeights) -> f64 
     // Pair (weight, value) for each component the weight matrix knows
     // about. A component is "present" iff its weight > 0 AND its
     // sub-score is `Some(_)`.
-    let components: [(f64, Option<f64>); 7] = [
+    let components: [(f64, Option<f64>); 9] = [
         (weights.text, text_score),
         (weights.vector, sub.vector_score),
         (weights.graph, sub.graph_score),
@@ -429,6 +519,8 @@ pub fn combine(intent: Intent, sub: &SubScores, weights: &FusionWeights) -> f64 
         (weights.actr, sub.actr_score),
         (weights.affect, sub.affect_similarity),
         (weights.ppr, sub.ppr_score),
+        (weights.dimension, sub.dimension_affinity),
+        (weights.reliability, sub.reliability_score),
     ];
 
     // Sum of weights for components that are actually present. This is
@@ -565,6 +657,33 @@ pub fn fuse_and_rank(
             w.affect *= 1.0 - p;
             w.ppr = p;
         }
+        // ISS-183 — dimension carve, same proportional mechanism as ppr.
+        // At `dimension_weight == 0.0` (default) this is inert → byte-
+        // identical fusion.
+        if cfg.dimension_weight > 0.0 {
+            let d = cfg.dimension_weight.clamp(0.0, 1.0);
+            w.text *= 1.0 - d;
+            w.vector *= 1.0 - d;
+            w.graph *= 1.0 - d;
+            w.recency *= 1.0 - d;
+            w.actr *= 1.0 - d;
+            w.affect *= 1.0 - d;
+            w.ppr *= 1.0 - d;
+            w.dimension = d;
+        }
+        // ISS-185 — reliability carve, same proportional mechanism.
+        if cfg.reliability_weight > 0.0 {
+            let rl = cfg.reliability_weight.clamp(0.0, 1.0);
+            w.text *= 1.0 - rl;
+            w.vector *= 1.0 - rl;
+            w.graph *= 1.0 - rl;
+            w.recency *= 1.0 - rl;
+            w.actr *= 1.0 - rl;
+            w.affect *= 1.0 - rl;
+            w.ppr *= 1.0 - rl;
+            w.dimension *= 1.0 - rl;
+            w.reliability = rl;
+        }
         w
     };
 
@@ -576,11 +695,23 @@ pub fn fuse_and_rank(
     // existing score (Abstract plan computes them differently — §4.4).
     for r in candidates.iter_mut() {
         if let ScoredResult::Memory {
-            ref sub_scores,
+            ref record,
+            ref mut sub_scores,
             ref mut score,
             ..
         } = r
         {
+            // ISS-183 — populate dimension_affinity when the channel is on.
+            // Inert at dimension_weight == 0.0 (never written → None).
+            if cfg.dimension_weight > 0.0 {
+                sub_scores.dimension_affinity =
+                    Some(dimension_affinity(intent, record.memory_type));
+            }
+            // ISS-185 — populate reliability from the existing metacog fn.
+            if cfg.reliability_weight > 0.0 {
+                sub_scores.reliability_score =
+                    Some(crate::confidence::content_reliability(record));
+            }
             *score = if use_factual_v2 {
                 combine_factual_v2(sub_scores)
             } else {
@@ -735,10 +866,112 @@ mod tests {
             actr_score: Some(0.3),
             affect_similarity: Some(0.2),
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         }
     }
 
-    // -------- FusionConfig::locked invariants --------
+    // -------- ISS-183 dimension routing channel --------
+
+    #[test]
+    fn dimension_affinity_matches_intent_expected_types() {
+        use crate::types::MemoryType as M;
+        // Factual → {Factual, Causal, Opinion}
+        assert_eq!(dimension_affinity(Intent::Factual, M::Factual), 1.0);
+        assert_eq!(dimension_affinity(Intent::Factual, M::Causal), 1.0);
+        assert_eq!(dimension_affinity(Intent::Factual, M::Episodic), 0.0);
+        // Episodic → {Episodic}
+        assert_eq!(dimension_affinity(Intent::Episodic, M::Episodic), 1.0);
+        assert_eq!(dimension_affinity(Intent::Episodic, M::Factual), 0.0);
+        // Affective → {Emotional}
+        assert_eq!(dimension_affinity(Intent::Affective, M::Emotional), 1.0);
+        assert_eq!(dimension_affinity(Intent::Affective, M::Opinion), 0.0);
+        // Hybrid → inert (always 1.0)
+        assert_eq!(dimension_affinity(Intent::Hybrid, M::Relational), 1.0);
+    }
+
+    #[test]
+    fn dimension_weight_defaults_to_zero_byte_identical() {
+        // locked() has dimension_weight 0.0 → dimension channel inert.
+        let cfg = FusionConfig::locked();
+        assert_eq!(cfg.dimension_weight, 0.0);
+        // A candidate whose dimension_affinity is set must NOT change the
+        // fused score when the weight is 0.0 (renormalization ignores a
+        // 0-weight component).
+        let mut sub = sub_full();
+        let s_without = combine(Intent::Factual, &sub, &cfg.signal_weights.get(Intent::Factual));
+        sub.dimension_affinity = Some(1.0);
+        let s_with = combine(Intent::Factual, &sub, &cfg.signal_weights.get(Intent::Factual));
+        assert!((s_without - s_with).abs() < 1e-12, "0-weight dimension must be inert");
+    }
+
+    #[test]
+    fn dimension_weight_carve_keeps_sum_one() {
+        // With dimension carved in, the effective weights still sum to 1.0.
+        let mut w = FusionConfig::locked().signal_weights.get(Intent::Factual);
+        let d = 0.2_f64;
+        w.text *= 1.0 - d;
+        w.vector *= 1.0 - d;
+        w.graph *= 1.0 - d;
+        w.recency *= 1.0 - d;
+        w.actr *= 1.0 - d;
+        w.affect *= 1.0 - d;
+        w.ppr *= 1.0 - d;
+        w.dimension = d;
+        assert!((w.sum() - 1.0).abs() < 1e-9, "carved weights must sum to 1.0");
+    }
+
+    // -------- ISS-185 reliability channel --------
+
+    #[test]
+    fn reliability_weight_defaults_to_zero_byte_identical() {
+        let cfg = FusionConfig::locked();
+        assert_eq!(cfg.reliability_weight, 0.0);
+        let mut sub = sub_full();
+        let s_without = combine(Intent::Factual, &sub, &cfg.signal_weights.get(Intent::Factual));
+        sub.reliability_score = Some(0.9);
+        let s_with = combine(Intent::Factual, &sub, &cfg.signal_weights.get(Intent::Factual));
+        assert!((s_without - s_with).abs() < 1e-12, "0-weight reliability must be inert");
+    }
+
+    #[test]
+    fn reliability_weight_carve_keeps_sum_one() {
+        let mut w = FusionConfig::locked().signal_weights.get(Intent::Factual);
+        let rl = 0.2_f64;
+        w.text *= 1.0 - rl;
+        w.vector *= 1.0 - rl;
+        w.graph *= 1.0 - rl;
+        w.recency *= 1.0 - rl;
+        w.actr *= 1.0 - rl;
+        w.affect *= 1.0 - rl;
+        w.ppr *= 1.0 - rl;
+        w.dimension *= 1.0 - rl;
+        w.reliability = rl;
+        assert!((w.sum() - 1.0).abs() < 1e-9, "carved weights must sum to 1.0");
+    }
+
+    #[test]
+    fn reliability_raises_score_when_weighted() {
+        let mut w = FusionConfig::locked().signal_weights.get(Intent::Factual);
+        let rl = 0.3_f64;
+        w.text *= 1.0 - rl;
+        w.vector *= 1.0 - rl;
+        w.graph *= 1.0 - rl;
+        w.recency *= 1.0 - rl;
+        w.actr *= 1.0 - rl;
+        w.affect *= 1.0 - rl;
+        w.ppr *= 1.0 - rl;
+        w.dimension *= 1.0 - rl;
+        w.reliability = rl;
+        let mut hi = sub_full();
+        hi.reliability_score = Some(0.95);
+        let mut lo = sub_full();
+        lo.reliability_score = Some(0.30);
+        assert!(
+            combine(Intent::Factual, &hi, &w) > combine(Intent::Factual, &lo, &w),
+            "higher reliability must fuse to a higher score"
+        );
+    }
 
     #[test]
     fn locked_weights_sum_to_one_per_plan() {
@@ -802,9 +1035,13 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         let sub_with = SubScores {
             ppr_score: Some(0.91),
+            dimension_affinity: None,
+            reliability_score: None,
             ..sub_without.clone()
         };
 
@@ -990,6 +1227,8 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         let s = combine(Intent::Factual, &sub, &w);
         let expected = 0.38 / 0.55;
@@ -1010,6 +1249,8 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         let s = combine(Intent::Factual, &sub, &w);
         // Live weights = 0.45 (graph). Renormalized: 0.45*0.7 / 0.45 = 0.7.
@@ -1083,6 +1324,8 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         let leader = SubScores {
             vector_score: Some(0.67),
@@ -1092,6 +1335,8 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         let weights = FusionConfig::locked().signal_weights.get(Intent::Factual);
 
@@ -1129,6 +1374,8 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         let s = combine_factual_v2(&sub);
         assert!(
@@ -1148,6 +1395,8 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         // bm25 just above threshold: bonus fires.
         let above = SubScores {
@@ -1158,6 +1407,8 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         let s_below = combine_factual_v2(&below);
         let s_above = combine_factual_v2(&above);
@@ -1180,6 +1431,8 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         assert_eq!(combine_factual_v2(&sub), 0.0);
     }
@@ -1200,6 +1453,8 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         let mk_record = || MemoryRecord {
             id: "test-mem-id".to_string(),
@@ -1268,6 +1523,8 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         let mk_record = || MemoryRecord {
             id: "test-mem-id".to_string(),
@@ -1356,6 +1613,8 @@ mod tests {
             actr: 0.0,
             affect: 0.0,
             ppr: 0.0,
+            dimension: 0.0,
+            reliability: 0.0,
         };
         assert!((w.sum() - 1.0).abs() < 1e-9);
     }

@@ -119,7 +119,13 @@ fn upsert_set_memory_is_idempotent() {
 
     assert!(!storage.memory_exists(id).unwrap());
     storage
-        .upsert_set_memory(id, "Audrey's pets: Pepper, Precious", 0.85, Some(meta), Some("default"))
+        .upsert_set_memory(
+            id,
+            "Audrey's pets: Pepper, Precious",
+            0.85,
+            Some(meta),
+            Some("default"),
+        )
         .unwrap();
     assert!(storage.memory_exists(id).unwrap());
 
@@ -136,23 +142,32 @@ fn upsert_set_memory_is_idempotent() {
 
     let conn = storage.conn();
     let n: i64 = conn
-        .query_row("SELECT COUNT(*) FROM nodes WHERE id = ?1", params![id], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT COUNT(*) FROM nodes WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(n, 1, "idempotent — no duplicate row");
     let content: String = conn
-        .query_row("SELECT content FROM nodes WHERE id = ?1", params![id], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT content FROM nodes WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(content, "Audrey's pets: Pepper, Precious, Panda");
     let kind: String = conn
-        .query_row("SELECT node_kind FROM nodes WHERE id = ?1", params![id], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT node_kind FROM nodes WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(kind, "memory", "set-memory is a normal memory, not an insight");
+    assert_eq!(
+        kind, "memory",
+        "set-memory is a normal memory, not an insight"
+    );
 }
 
 #[test]

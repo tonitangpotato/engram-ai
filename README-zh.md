@@ -4,7 +4,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/engramai.svg)](https://crates.io/crates/engramai)
 [![docs.rs](https://docs.rs/engramai/badge.svg)](https://docs.rs/engramai)
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 
 **中文 | [English](README.md)**
 
@@ -315,7 +315,7 @@ Engram 正在统一到单一的图结构存储基底 —— 所有子系统都�
 
 **对用户的影响：** 公开 API 没有变化。`Memory::new(...)`、`mem.add(...)`、`mem.recall(...)` 行为完全一致。基底迁移是内部的 —— 你自动获得统一的读路径，遇到回归可以通过 `MemoryConfig { unified_substrate: false, .. }` 临时回退。
 
-设计细节见仓库的 [v0.4 substrate 设计文档](https://github.com/tonitangpotato/engram-ai/blob/main/.gid/features/v04-unified-substrate/design.md)。
+设计细节见仓库的 [v0.4 substrate 设计文档](https://github.com/<project>/engram-ai/blob/main/.gid/features/v04-unified-substrate/design.md)。
 
 ---
 
@@ -326,7 +326,7 @@ Engram 正在统一到单一的图结构存储基底 —— 所有子系统都�
 | `Factual` | 事实、知识 | "Rust 1.75 引入了 async fn in traits" |
 | `Episodic` | 事件、经历 | "凌晨3点部署 v2.0，搞挂了生产环境" |
 | `Procedural` | 方法、流程 | "部署步骤：cargo build --release, scp, restart" |
-| `Relational` | 人物、关系 | "potato 做系统级开发时偏好 Rust 而非 Python" |
+| `Relational` | 人物、关系 | "alice 做系统级开发时偏好 Rust 而非 Python" |
 | `Emotional` | 感受、反应 | "今天第三次 CI 失败，很沮丧" |
 | `Opinion` | 偏好、观点 | "GraphQL 对大多数场景来说过度设计了" |
 | `Causal` | 因 → 果 | "跳过测试 → 上周二生产事故" |
@@ -477,16 +477,16 @@ src/
 
 ## 开源协议
 
-AGPL-3.0-or-later。详见 [LICENSE](LICENSE)。
+Apache-2.0。详见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。engramai 0.2.3 及之前的版本为 AGPL-3.0-or-later。
 
 ## 引用
 
 ```bibtex
 @software{engramai,
   title  = {Engram: A Cognitive Substrate for AI Agents},
-  author = {Toni Tang},
+  author = {<project>},
   year   = {2026},
-  url    = {https://github.com/tonitangpotato/engram-ai},
+  url    = {https://github.com/<project>/engram-ai},
   note   = {Rust. ACT-R, Hebbian learning, Ebbinghaus forgetting, cognitive synthesis.}
 }
 ```

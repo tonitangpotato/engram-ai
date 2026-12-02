@@ -433,8 +433,17 @@ pub fn build_delta_with_policy(
     // Two collections threaded together: new edge rows and invalidation
     // directives. `Update` produces both; `Add` produces only the row;
     // `None` produces neither.
+    //
+    // ISS-236: `invalidated_ids` enforces set semantics at insertion. Two
+    // `Update` decisions in one delta can supersede the SAME prior edge
+    // (dense ingest: two triples updating one existing relation); pushing
+    // both would trip `validate_references`' duplicate-edge_id invariant
+    // and drop the WHOLE delta. First invalidation wins (an edge has one
+    // `superseded_by`); later updates still emit their new edge rows.
     let mut edges: Vec<Edge> = Vec::new();
     let mut invalidations: Vec<EdgeInvalidation> = Vec::new();
+    let mut invalidated_ids: std::collections::HashSet<uuid::Uuid> =
+        std::collections::HashSet::new();
     let mut edge_failures: Vec<StageFailureRow> = Vec::new();
 
     for er in edge_decisions {
@@ -447,11 +456,20 @@ pub fn build_delta_with_policy(
                 let new_edge = build_new_edge(er, Some(*supersedes), now, ctx);
                 let new_id = new_edge.id;
                 edges.push(new_edge);
-                invalidations.push(EdgeInvalidation {
-                    edge_id: *supersedes,
-                    invalidated_at: dt_to_unix(now),
-                    superseded_by: Some(new_id),
-                });
+                if invalidated_ids.insert(*supersedes) {
+                    invalidations.push(EdgeInvalidation {
+                        edge_id: *supersedes,
+                        invalidated_at: dt_to_unix(now),
+                        superseded_by: Some(new_id),
+                    });
+                } else {
+                    log::debug!(
+                        "persist: edge {} already invalidated in this delta — \
+                         skipping duplicate invalidation (superseding edge {} still added)",
+                        supersedes,
+                        new_id,
+                    );
+                }
             }
             EdgeDecision::DeferToLlm => match tiebreak_policy {
                 OnTiebreakFailure::Conservative => {

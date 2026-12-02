@@ -3,7 +3,7 @@ name = "engramai-migrate"
 version = "0.1.0"
 edition = "2021"
 description = "Migration tooling for engramai v0.2.x → v0.3 schema upgrades."
-license = "AGPL-3.0-or-later"
+license = "Apache-2.0"
 
 [dependencies]
 thiserror = "2.0"

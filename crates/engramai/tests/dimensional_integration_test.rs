@@ -87,7 +87,7 @@ fn test_old_memories_backward_compat() {
     // Store WITHOUT metadata (simulates pre-dimensional memories)
     let _id = mem
         .add(
-            "potato prefers Rust over Python for systems programming",
+            "alice prefers Rust over Python for systems programming",
             MemoryType::Opinion,
             Some(0.6),
             Some("test"),
@@ -97,7 +97,7 @@ fn test_old_memories_backward_compat() {
 
     // Should recall fine — TypeWeights::default() (all 1.0) acts as passthrough
     let results = mem
-        .recall("potato programming language preference", 5, None, None)
+        .recall("alice programming language preference", 5, None, None)
         .unwrap();
     assert!(
         !results.is_empty(),
@@ -115,10 +115,10 @@ fn test_old_memories_backward_compat() {
 #[test]
 fn test_type_weights_inference_from_extracted_fact() {
     let mut fact = ExtractedFact::default();
-    fact.core_fact = "potato switched from Python to Rust because compile-time guarantees prevent runtime crashes".to_string();
+    fact.core_fact = "alice switched from Python to Rust because compile-time guarantees prevent runtime crashes".to_string();
     fact.causation = Some("compile-time guarantees prevent runtime crashes".to_string());
     fact.outcome = Some("switched tech stack successfully".to_string());
-    fact.participants = Some("potato".to_string());
+    fact.participants = Some("alice".to_string());
 
     let tw = infer_type_weights(&fact);
 
@@ -155,7 +155,7 @@ fn test_episodic_inference() {
     let mut fact = ExtractedFact::default();
     fact.core_fact = "we had a team meeting about the migration plan".to_string();
     fact.temporal = Some("yesterday afternoon".to_string());
-    fact.participants = Some("potato, team".to_string());
+    fact.participants = Some("alice, team".to_string());
     fact.context = Some("weekly sync meeting".to_string());
     fact.location = Some("office".to_string());
 

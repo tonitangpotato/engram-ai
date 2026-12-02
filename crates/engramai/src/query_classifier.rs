@@ -534,14 +534,22 @@ const ASKS_FOR_DATE_EN: &[&str] = &[
 ];
 
 /// Chinese counterparts of [`ASKS_FOR_DATE_EN`].
-const ASKS_FOR_DATE_ZH: &[&str] = &["什么时候", "何时", "哪一年", "哪年", "哪一天", "几月", "什么时间"];
+const ASKS_FOR_DATE_ZH: &[&str] = &[
+    "什么时候",
+    "何时",
+    "哪一年",
+    "哪年",
+    "哪一天",
+    "几月",
+    "什么时间",
+];
 
 /// ISS-205 — `true` when the query asks for a date as its answer (a
 /// "when did X" / "which year" question). See [`ASKS_FOR_DATE_EN`] for
 /// why this is a dedicated predicate rather than reusing the existing
 /// temporal classifiers.
 ///
-/// Public so downstream consumers (e.g. engram-bench answer extraction,
+/// Public so downstream consumers (e.g. benchmark answer extraction,
 /// ISS-212) can gate date-asking-specific prompt guidance on the same
 /// signal the retrieval reservation uses — keeping retrieval and
 /// generation aligned on "is this a date-asking query".
@@ -1108,7 +1116,7 @@ mod tests {
 
     #[test]
     fn test_classify_temporal_chinese() {
-        let analysis = classify_query("昨天potato说了什么");
+        let analysis = classify_query("昨天alice说了什么");
         assert_eq!(analysis.query_type, QueryType::Temporal);
         assert!(analysis.time_range.is_some());
     }
@@ -1274,13 +1282,13 @@ mod tests {
 
     #[test]
     fn test_intent_relational_english() {
-        let analysis = classify_query("what is the relationship between potato and engram");
+        let analysis = classify_query("what is the relationship between alice and engram");
         assert_eq!(analysis.query_intent, QueryIntent::Relational);
     }
 
     #[test]
     fn test_intent_relational_chinese() {
-        let analysis = classify_query("potato和小明的关系");
+        let analysis = classify_query("alice和小明的关系");
         assert_eq!(analysis.query_intent, QueryIntent::Relational);
     }
 

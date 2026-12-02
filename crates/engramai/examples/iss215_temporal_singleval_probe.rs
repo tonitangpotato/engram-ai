@@ -71,7 +71,11 @@ fn main() {
                             || t.contains(", ");
                         println!(
                             "           VERDICT: {}",
-                            if noisy { "NOISY (multi-signal/parens)" } else { "CLEAN (single value)" }
+                            if noisy {
+                                "NOISY (multi-signal/parens)"
+                            } else {
+                                "CLEAN (single value)"
+                            }
                         );
                     }
                 }

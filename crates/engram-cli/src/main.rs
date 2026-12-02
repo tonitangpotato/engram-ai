@@ -61,6 +61,12 @@ struct Cli {
     #[arg(long, env = "ENGRAM_EMBEDDING_HOST")]
     embedding_host: Option<String>,
 
+    /// Embedding dimensions (default: 768). Must match --embedding-model:
+    /// it is written to node_embeddings.dimensions and sizes the graph
+    /// entity vectors. bge-m3 = 1024.
+    #[arg(long, env = "ENGRAM_EMBEDDING_DIM")]
+    embedding_dim: Option<usize>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -611,6 +617,30 @@ enum Commands {
     #[command(subcommand)]
     Knowledge(KnowledgeCommand),
 
+    /// Batch-move memory nodes between namespaces (ISS-251; audited,
+    /// reversible). Default is a dry run; pass --apply to write.
+    Retag {
+        /// JSONL plan: one {"id": "...", "ns": "project:x", "by": "..."} per line.
+        #[arg(long, required_unless_present = "rollback")]
+        plan: Option<PathBuf>,
+
+        /// Write the changes (single transaction). Without this: dry run.
+        #[arg(long, conflicts_with = "rollback")]
+        apply: bool,
+
+        /// Reverse every move of a previous run_id.
+        #[arg(long)]
+        rollback: Option<String>,
+
+        /// Reason recorded in namespace_moves.
+        #[arg(long, default_value = "retag")]
+        reason: String,
+
+        /// Namespace the rows must currently be in (others are skipped).
+        #[arg(long, default_value = "default")]
+        from: String,
+    },
+
     /// Migrate database from v0.2.x to v0.3 (additive schema, idempotent, resumable).
     ///
     /// See `.gid/features/v03-migration/design.md` §9.1 for the full flag surface.
@@ -1077,6 +1107,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cli = Cli::parse();
 
+    // ISS-251: retag needs only a raw connection — do not construct Memory
+    // (embeddings/extractor init) against a large production db.
+    if let Commands::Retag { ref plan, apply, ref rollback, ref reason, ref from } = cli.command {
+        let mut conn = rusqlite::Connection::open(&cli.database)?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        let report = if let Some(run_id) = rollback {
+            engramai::retag::rollback(&mut conn, run_id)?
+        } else {
+            let text = std::fs::read_to_string(plan.as_ref().expect("clap: plan required"))?;
+            let mut p = engramai::retag::parse_plan(&text, reason)?;
+            p.from = from.clone();
+            if apply { engramai::retag::apply(&mut conn, &p)? } else { engramai::retag::dry_run(&conn, &p)? }
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
     // Migration short-circuit — runs against a v0.2 DB that the v0.3
     // Memory cannot open. Handle BEFORE constructing Memory.
     if let Commands::Migrate {
@@ -1130,6 +1177,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ref host) = cli.embedding_host {
         embedding_config.host = host.clone();
     }
+    if let Some(dim) = cli.embedding_dim {
+        embedding_config.dimensions = dim;
+    }
 
     // Build memory config with embedding settings
     let mem_config = MemoryConfig {
@@ -1148,6 +1198,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(agent_id) = &cli.agent_id {
         mem.set_agent_id(agent_id);
     }
+
+    // ISS-252: the CLI is an operator/diagnostic tool — its recalls must not
+    // raise ACT-R activation of what it looks at.
+    mem.storage_mut().set_access_source(engramai::AccessSource::Background);
 
     match cli.command {
         Commands::Init { force } => {
@@ -3413,6 +3467,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+
+        Commands::Retag { .. } => unreachable!("handled before Memory construction"),
 
         Commands::Migrate { .. } => {
             // Handled in early short-circuit at the top of main(). Reaching

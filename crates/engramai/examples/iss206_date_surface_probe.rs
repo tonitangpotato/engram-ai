@@ -36,7 +36,7 @@ fn default_db() -> String {
     })
 }
 
-/// Mirror of engram-bench `derived_temporal_value`: reads
+/// Mirror of <project> `derived_temporal_value`: reads
 /// /engram/dimensions/temporal/value from MemoryRecord.metadata.
 fn derived_temporal_value(meta: &Option<serde_json::Value>) -> Option<String> {
     let v = meta
@@ -74,7 +74,7 @@ fn main() {
     println!("derived_temporal_value: {derived:?}");
 
     // Reproduce the bench generator line (surfacing ON, the default).
-    // engram-bench format_context_block: `when = derived.or(occurred_at)`.
+    // <project> format_context_block: `when = derived.or(occurred_at)`.
     let when = derived.clone().unwrap_or_else(|| {
         rec.occurred_at
             .map(|d| d.format("%Y-%m-%d").to_string())

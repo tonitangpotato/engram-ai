@@ -17,7 +17,7 @@ fn test_basic_workflow() {
     // Add memories
     let id1 = mem
         .add(
-            "potato prefers action",
+            "alice prefers action",
             MemoryType::Relational,
             Some(0.7),
             None,
@@ -36,9 +36,9 @@ fn test_basic_workflow() {
         .unwrap();
 
     // Recall
-    let results = mem.recall("potato preference", 5, None, None).unwrap();
+    let results = mem.recall("alice preference", 5, None, None).unwrap();
     assert!(!results.is_empty());
-    assert!(results[0].record.content.contains("potato"));
+    assert!(results[0].record.content.contains("alice"));
 
     // Pin
     mem.pin(&id1).unwrap();

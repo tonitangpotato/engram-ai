@@ -4,8 +4,11 @@ version = "0.2.4"
 edition = "2021"
 rust-version = "1.75"
 description = "Neuroscience-grounded memory system for AI agents. ACT-R activation, Hebbian learning, Ebbinghaus forgetting, cognitive consolidation."
-authors = ["Toni Tang <tonitangpotato@gmail.com>"]
-license = "AGPL-3.0-or-later"
+authors = ["tonitangpotato"]
+# Only the library ships (2026-12-01): the crate used to carry .gid/ design
+# docs, review logs, tests and examples with personal paths and names.
+include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE"]
+license = "Apache-2.0"
 repository = "https://github.com/tonitangpotato/engram-ai"
 keywords = ["ai", "memory", "cognitive-science", "agent", "neuroscience"]
 categories = ["science", "database", "algorithms"]
@@ -60,7 +63,7 @@ strsim = "0.11"
 blake3 = "1"
 
 # Community detection for topic discovery
-infomap-rs = { version = "0.1.1", path = "../../../infomap-rs" }
+infomap-rs = "0.1.1"
 
 # ANN (Approximate Nearest Neighbors) for scalable topic discovery
 hnsw = "0.11"

@@ -76,6 +76,44 @@ fn tokenize_like_unicode61(text: &str) -> Vec<String> {
     tokens
 }
 
+/// Chinese function words and fillers that jieba emits as tokens. In an
+/// OR query each one matches a large share of all memories, and bm25 then
+/// ranks "contains many 的/了" above "contains the one rare term the user
+/// asked about" — the 15 FTS slots fill with noise (ISS-253).
+const CJK_QUERY_STOPWORDS: &[&str] = &[
+    "的", "了", "是", "在", "和", "与", "或", "也", "都", "就", "还", "又", "而", "及",
+    "我", "你", "他", "她", "它", "我们", "你们", "他们", "这", "那", "这个", "那个", "这些", "那些",
+    "里", "上", "下", "中", "吗", "呢", "吧", "啊", "呀", "嘛", "哦", "么", "着", "过", "得", "地",
+    "一个", "一下", "有", "没有", "要", "会", "能", "可以", "怎么", "怎么样", "为什么", "什么", "如何",
+    "现在", "然后", "还有", "就是", "一些", "已经", "之前", "之后", "问题", "看看", "一", "把", "被", "给", "让",
+];
+
+/// ASCII stopwords that carry no topic.
+const ASCII_QUERY_STOPWORDS: &[&str] = &[
+    "the", "a", "an", "of", "to", "in", "on", "for", "and", "or", "is", "are", "was", "be", "it",
+    "this", "that", "with", "how", "what", "why", "do", "does", "did", "i", "you", "we", "my",
+];
+
+/// Query terms worth matching: drop stopwords and single CJK characters
+/// (one character matches nearly everything). If that leaves nothing, keep
+/// the original terms rather than returning no FTS signal at all.
+pub fn fts_query_terms(words: &[String]) -> Vec<String> {
+    let kept: Vec<String> = words
+        .iter()
+        .filter(|w| {
+            let lw = w.to_lowercase();
+            let cjk = w.chars().any(is_cjk_char);
+            if cjk {
+                w.chars().count() >= 2 && !CJK_QUERY_STOPWORDS.contains(&w.as_str())
+            } else {
+                !ASCII_QUERY_STOPWORDS.contains(&lw.as_str())
+            }
+        })
+        .cloned()
+        .collect();
+    if kept.is_empty() { words.to_vec() } else { kept }
+}
+
 /// Check if a character is CJK (Chinese/Japanese/Korean).
 fn is_cjk_char(ch: char) -> bool {
     matches!(ch,
@@ -226,12 +264,37 @@ pub(crate) const LEGACY_CONTRADICTED_BY_KEY: &str = "_legacy_contradicted_by";
 /// Returns `Option<String>` so an all-empty input maps to `None`
 /// and the SQL `COALESCE(?, '{}')` path stays bug-for-bug with the
 /// previous behaviour.
+/// ISS-243 — extract affect from a memory's (merged) attributes JSON into
+/// the values bound to `nodes.agent_affect` / `nodes.arousal`.
+///
+/// Returns `(agent_affect_json, arousal)`:
+/// - `agent_affect_json`: `Some("{\"valence\":<f64>}")` when the attributes
+///   carry a non-null numeric `valence`; `None` otherwise (column stays NULL).
+/// - `arousal`: the numeric `arousal` from attributes, or `0.0` (column
+///   default) when absent — never NULL (the column is `NOT NULL DEFAULT 0.0`).
+///
+/// Deterministic, allocation-light. A missing/blank attributes blob, or one
+/// without these keys, yields `(None, 0.0)` so affect-less memories are
+/// byte-identical to the pre-ISS-243 write.
+pub(crate) fn extract_affect_for_columns(attributes_json: Option<&str>) -> (Option<String>, f64) {
+    let Some(raw) = attributes_json else {
+        return (None, 0.0);
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return (None, 0.0),
+    };
+    let valence = parsed.get("valence").and_then(|v| v.as_f64());
+    let arousal = parsed.get("arousal").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let affect_json = valence.map(|v| format!("{{\"valence\":{v}}}"));
+    (affect_json, arousal)
+}
+
 pub(crate) fn merge_legacy_memory_attributes(
     attributes_json: Option<&str>,
     contradicts: Option<&str>,
     contradicted_by: Option<&str>,
-) -> Option<String> {
-    let has_contradicts = contradicts.map(|s| !s.is_empty()).unwrap_or(false);
+) -> Option<String> {    let has_contradicts = contradicts.map(|s| !s.is_empty()).unwrap_or(false);
     let has_contradicted_by = contradicted_by.map(|s| !s.is_empty()).unwrap_or(false);
     if !has_contradicts && !has_contradicted_by {
         return attributes_json.map(|s| s.to_string());
@@ -291,6 +354,20 @@ pub struct EmbeddingStats {
     pub dimensions: Option<usize>,
 }
 
+/// Outcome of [`Storage::drop_legacy_memories_tables`] (ISS-234 / T39).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LegacyDropReport {
+    /// `true` if this call performed the drop; `false` if the tables
+    /// were already gone (idempotent re-run).
+    pub dropped: bool,
+    /// Live (non-soft-deleted) legacy rows verified as projected into
+    /// `nodes` before the drop.
+    pub live_rows_checked: u64,
+    /// Live rows found WITHOUT a `nodes` counterpart. Always 0 on a
+    /// successful drop — a non-zero count aborts before dropping.
+    pub unprojected_rows: u64,
+}
+
 /// One outgoing structural edge of an entity-set candidate (ISS-201 lever-(b)).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EntitySetObject {
@@ -310,6 +387,40 @@ pub struct EntitySetCandidate {
     pub entity_id: String,
     pub entity_name: String,
     pub objects: Vec<EntitySetObject>,
+}
+
+/// One dated event of a temporal-chain candidate
+/// (memory-consolidation-reasoning §5.3).
+///
+/// Sourced from an `occurred_on` literal edge (ISS-204): the `occurred_at`
+/// date comes from the edge's `target_literal`, the `event_text` from the
+/// edge's provenance memory (`source_memory_id` → `nodes.content`). The edge
+/// already passed the ISS-204 point-precision gate (`Day`/`Exact` only), so
+/// every row here carries an orderable ISO date.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TemporalChainEvent {
+    /// ISO date the event occurred on (decoded `target_literal`, e.g.
+    /// `2023-07-05`). Lexicographic order == chronological order.
+    pub occurred_at: String,
+    /// Event description (content of the provenance memory).
+    pub event_text: String,
+    /// Memory the `occurred_on` edge was extracted from (provenance).
+    pub source_memory_id: Option<String>,
+}
+
+/// A subject entity whose `occurred_on` edges form an orderable timeline
+/// (memory-consolidation-reasoning §5.2). The temporal-chain composer renders
+/// `events` (already date-sorted) into a single chain node.
+///
+/// Distinct from [`EntitySetCandidate`]: that projects `(predicate, object)`
+/// attribute triples and has no `occurred_at`; this projects dated events from
+/// `occurred_on` edges and is ordered by date, not weight.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TemporalChainCandidate {
+    pub subject_entity_id: String,
+    pub subject_name: String,
+    /// Events sorted ascending by `occurred_at` (chronological).
+    pub events: Vec<TemporalChainEvent>,
 }
 
 /// Decode an edge object string: `target_literal` is stored as JSON, so a
@@ -354,9 +465,30 @@ fn generate_entity_id(name: &str, _entity_type: &str, namespace: &str) -> String
     crate::graph::canonical_entity_id(name, namespace).to_string()
 }
 
+/// ISS-246 — how a node's provenance referrers are resolved before the node
+/// is deleted from `nodes`. `Detach` (forget) NULLs them; `Repoint` (merge)
+/// moves them to the surviving `keep` node.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NodeReferrerMode<'a> {
+    Detach,
+    Repoint(&'a str),
+}
+
 /// SQLite-backed memory storage with FTS5 search.
-pub struct Storage {
-    conn: Connection,
+/// ISS-252: collapse sorted access timestamps closer than
+/// [`ACCESS_COALESCE_SECS`] to the first of each burst.
+pub fn coalesce_accesses(sorted: &[f64]) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::with_capacity(sorted.len());
+    for &t in sorted {
+        match out.last() {
+            Some(&last) if t - last < ACCESS_COALESCE_SECS => {}
+            _ => out.push(t),
+        }
+    }
+    out
+}
+
+pub struct Storage {    conn: Connection,
     /// v0.4 unified substrate read-switch.
     ///
     /// When `true`, Phase D read adapters fetch rows from the unified
@@ -376,7 +508,35 @@ pub struct Storage {
     /// Defaults to `false` so existing constructors (`Storage::new`)
     /// keep legacy behavior bit-identical.
     unified_substrate: bool,
+    /// ISS-252: who the accesses recorded right now are for. Set by the
+    /// recall caller (`Memory::with_access_source`); `User` by default.
+    access_source: AccessSource,
+    /// The embedding model this process compares against (`provider/model`).
+    /// `node_embeddings` holds one row per (node, model), so with two models
+    /// present an unscoped "first row" read hands out vectors of the wrong
+    /// dimension — cosine against them is silently 0. Set by `Memory::new`.
+    active_embedding_model: Option<String>,
 }
+
+/// ISS-252: provenance of an access. Only `User` accesses feed ACT-R
+/// activation — a background job re-running the same query is the system
+/// talking to itself, not use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessSource {
+    #[default]
+    User,
+    Background,
+}
+
+impl AccessSource {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::User => "user", Self::Background => "background" }
+    }
+}
+
+/// ISS-252: accesses to one memory closer together than this count once in
+/// activation (one turn's several recall paths, retries, merge + recall).
+pub const ACCESS_COALESCE_SECS: f64 = 60.0;
 
 // ---------------------------------------------------------------------
 // ISS-019 Step 7a — merge-tracking helpers (v2-first, v1-fallback).
@@ -518,50 +678,56 @@ impl Storage {
         // ISS-019 Step 7b: backfill_queue table (v1 → v2 dimensional recovery).
         Self::migrate_backfill_queue(&conn)?;
 
-        // Add deleted_at column for soft-delete
-        match conn.execute(
-            "ALTER TABLE memories ADD COLUMN deleted_at TEXT DEFAULT NULL",
-            [],
-        ) {
-            Ok(_) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e),
-        }
+        // ISS-234 AC-4: the legacy-column ALTERs below only apply while
+        // the legacy table exists (post-drop `create_schema` no longer
+        // creates it, and ALTER on a missing table is a hard error, not
+        // a "duplicate column" no-op).
+        if Self::table_exists(&conn, "memories")? {
+            // Add deleted_at column for soft-delete
+            match conn.execute(
+                "ALTER TABLE memories ADD COLUMN deleted_at TEXT DEFAULT NULL",
+                [],
+            ) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(e),
+            }
 
-        // Index for soft-delete filter performance
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_memories_deleted_at ON memories(deleted_at);",
-        )?;
+            // Index for soft-delete filter performance
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_memories_deleted_at ON memories(deleted_at);",
+            )?;
 
-        // Add superseded_by column for memory supersession (GUARD-ss.3: idempotent migration)
-        match conn.execute(
-            "ALTER TABLE memories ADD COLUMN superseded_by TEXT DEFAULT ''",
-            [],
-        ) {
-            Ok(_) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e),
-        }
+            // Add superseded_by column for memory supersession (GUARD-ss.3: idempotent migration)
+            match conn.execute(
+                "ALTER TABLE memories ADD COLUMN superseded_by TEXT DEFAULT ''",
+                [],
+            ) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(e),
+            }
 
-        // ISS-103: split occurred_at out of created_at.
-        //
-        // `created_at` is wall-clock ingest time (drives Ebbinghaus decay).
-        // `occurred_at` is the event/fact's logical time (drives temporal
-        // grounding & temporal-range queries). Nullable: `None` means
-        // "we don't know when this happened" — readers fall back to
-        // `created_at`.
-        //
-        // Pre-ISS-103 rows: `occurred_at` defaults to NULL. They retain
-        // ISS-087 behaviour where `created_at` was being overloaded with
-        // event time; new ingests after this migration write the two
-        // columns independently.
-        match conn.execute(
-            "ALTER TABLE memories ADD COLUMN occurred_at REAL DEFAULT NULL",
-            [],
-        ) {
-            Ok(_) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e),
+            // ISS-103: split occurred_at out of created_at.
+            //
+            // `created_at` is wall-clock ingest time (drives Ebbinghaus decay).
+            // `occurred_at` is the event/fact's logical time (drives temporal
+            // grounding & temporal-range queries). Nullable: `None` means
+            // "we don't know when this happened" — readers fall back to
+            // `created_at`.
+            //
+            // Pre-ISS-103 rows: `occurred_at` defaults to NULL. They retain
+            // ISS-087 behaviour where `created_at` was being overloaded with
+            // event time; new ingests after this migration write the two
+            // columns independently.
+            match conn.execute(
+                "ALTER TABLE memories ADD COLUMN occurred_at REAL DEFAULT NULL",
+                [],
+            ) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(e),
+            }
         }
 
         // v0.3 graph layer schema (additive; never touches v0.2 tables).
@@ -651,10 +817,43 @@ impl Storage {
         // (all are idempotent per GUARD-ss.3).
         Self::bump_schema_version_v04_additive(&conn)?;
 
+        // ISS-252: access provenance (additive; old rows count as user).
+        Self::migrate_access_log_source(&conn)?;
+
         Ok(Self {
             conn,
             unified_substrate,
+            access_source: AccessSource::User,
+            active_embedding_model: None,
         })
+    }
+
+    /// ISS-252: add `access_log.source` if missing. Idempotent.
+    fn migrate_access_log_source(conn: &Connection) -> SqlResult<()> {
+        if !Self::table_exists(conn, "access_log")? {
+            return Ok(());
+        }
+        let has: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('access_log') WHERE name = 'source'")?
+            .exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE access_log ADD COLUMN source TEXT NOT NULL DEFAULT 'user'")?;
+        }
+        Ok(())
+    }
+
+    pub fn set_access_source(&mut self, s: AccessSource) -> AccessSource {
+        std::mem::replace(&mut self.access_source, s)
+    }
+
+    pub fn access_source(&self) -> AccessSource {
+        self.access_source
+    }
+
+    /// Scope model-agnostic embedding reads (`get_embedding_for_memory`) to
+    /// this model. `None` keeps the legacy "any model" behaviour.
+    pub fn set_active_embedding_model(&mut self, model: Option<&str>) {
+        self.active_embedding_model = model.map(Self::normalize_model_id);
     }
 
     /// Run all v0.4 Phase A migrations (T05–T09) on a foreign connection.
@@ -1067,6 +1266,100 @@ impl Storage {
     /// (e.g. T07 trigger creation fails after T05/T06 succeed) leaves
     /// the version string unchanged, and the next `open()` retries the
     /// missing pieces.
+    /// ISS-234 AC-4 / Phase F T39: drop the legacy `memories` + `memories_fts`
+    /// tables and mark the drop as sticky.
+    ///
+    /// This is DELIBERATELY NOT called from `Storage::new` — it is the
+    /// point of no return for a database and must be invoked explicitly
+    /// (operator action / release migration), after:
+    /// 1. `unified_substrate=true` has been the running mode (T32+),
+    /// 2. the Phase-C backfills have completed (all legacy rows projected
+    ///    into `nodes` — verify via `backfill_runs` audit),
+    /// 3. a LoCoMo regression gate has passed against the pre-drop baseline.
+    ///
+    /// Preconditions enforced here (fail loudly, drop nothing):
+    /// - the `nodes` table must exist,
+    /// - every live `memories` row must have a `nodes` counterpart
+    ///   (zero unprojected rows) — otherwise the drop would destroy data.
+    ///
+    /// Idempotent: re-running after a successful drop is a no-op.
+    /// The sticky marker `engram_meta.legacy_memories_dropped` prevents
+    /// `create_schema` from resurrecting empty legacy tables on reopen.
+    pub fn drop_legacy_memories_tables(&self) -> Result<LegacyDropReport, rusqlite::Error> {
+        let conn = &self.conn;
+
+        // Already dropped → idempotent no-op.
+        if !Self::table_exists(conn, "memories")? {
+            conn.execute(
+                "INSERT OR REPLACE INTO engram_meta (key, value) \
+                 VALUES ('legacy_memories_dropped', datetime('now'))",
+                [],
+            )?;
+            return Ok(LegacyDropReport {
+                dropped: false,
+                live_rows_checked: 0,
+                unprojected_rows: 0,
+            });
+        }
+
+        // Precondition 1: nodes must exist.
+        if !Self::table_exists(conn, "nodes")? {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+                Some(
+                    "drop_legacy_memories_tables: `nodes` does not exist — \
+                     run the unified-substrate migrations first"
+                        .to_string(),
+                ),
+            ));
+        }
+
+        // Precondition 2: zero unprojected live rows. A live legacy row
+        // with no nodes counterpart would be DESTROYED by the drop.
+        let live_rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let unprojected: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM memories m \
+             WHERE m.deleted_at IS NULL \
+               AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = m.id)",
+            [],
+            |r| r.get(0),
+        )?;
+        if unprojected > 0 {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+                Some(format!(
+                    "drop_legacy_memories_tables: {unprojected} live memories rows \
+                     have NO nodes counterpart — run backfill_memories_to_nodes \
+                     first; dropping now would destroy them"
+                )),
+            ));
+        }
+
+        // Point of no return.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS memories_fts; \
+             DROP TABLE IF EXISTS memories;",
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO engram_meta (key, value) \
+             VALUES ('legacy_memories_dropped', datetime('now'))",
+            [],
+        )?;
+        log::info!(
+            "ISS-234 T39: dropped legacy memories/memories_fts ({live_rows} live rows, \
+             all projected into nodes)"
+        );
+        Ok(LegacyDropReport {
+            dropped: true,
+            live_rows_checked: live_rows as u64,
+            unprojected_rows: 0,
+        })
+    }
+
     fn bump_schema_version_v04_additive(conn: &Connection) -> SqlResult<()> {
         // Ensure engram_meta exists. `Storage::new` creates it in the
         // legacy bootstrap section (storage.rs:738), but
@@ -1163,8 +1456,29 @@ impl Storage {
     }
 
     fn create_schema(conn: &Connection) -> SqlResult<()> {
-        conn.execute_batch(
-            r#"
+        // ISS-234 AC-4: once the legacy tables have been deliberately
+        // dropped (drop_legacy_memories_tables), the drop is STICKY —
+        // re-opening must not resurrect empty `memories`/`memories_fts`.
+        // `engram_meta` may not exist yet on a fresh DB; treat that as
+        // not-dropped.
+        let legacy_dropped: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='engram_meta'",
+                [],
+                |row| row.get::<_, i64>(0).map(|n| n > 0),
+            )
+            .unwrap_or(false)
+            && conn
+                .query_row(
+                    "SELECT value FROM engram_meta WHERE key = 'legacy_memories_dropped'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .is_ok();
+
+        if !legacy_dropped {
+            conn.execute_batch(
+                r#"
             CREATE TABLE IF NOT EXISTS memories (
                 id TEXT PRIMARY KEY,
                 content TEXT NOT NULL,
@@ -1184,6 +1498,20 @@ impl Storage {
                 namespace TEXT NOT NULL DEFAULT 'default'
             );
 
+            CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(memory_type);
+            CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories(namespace);
+
+            -- FTS5 for full-text search (manually managed, not via triggers,
+            -- so we can pre-process content for CJK/ASCII boundary tokenization)
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                content
+            );
+            "#,
+            )?;
+        }
+
+        conn.execute_batch(
+            r#"
             CREATE TABLE IF NOT EXISTS access_log (
                 memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
                 accessed_at REAL NOT NULL
@@ -1251,8 +1579,6 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_access_log_mid ON access_log(memory_id);
             CREATE INDEX IF NOT EXISTS idx_hebbian_source ON hebbian_links(source_id);
             CREATE INDEX IF NOT EXISTS idx_hebbian_target ON hebbian_links(target_id);
-            CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(memory_type);
-            CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories(namespace);
             CREATE INDEX IF NOT EXISTS idx_hebbian_namespace ON hebbian_links(namespace);
             CREATE INDEX IF NOT EXISTS idx_entities_namespace ON entities(namespace);
             CREATE INDEX IF NOT EXISTS idx_entity_relations_source ON entity_relations(source_id);
@@ -1277,12 +1603,6 @@ impl Storage {
 
             CREATE INDEX IF NOT EXISTS idx_provenance_insight ON synthesis_provenance(insight_id);
             CREATE INDEX IF NOT EXISTS idx_provenance_source ON synthesis_provenance(source_id);
-
-            -- FTS5 for full-text search (manually managed, not via triggers,
-            -- so we can pre-process content for CJK/ASCII boundary tokenization)
-            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-                content
-            );
             "#,
         )?;
         Ok(())
@@ -1453,9 +1773,7 @@ impl Storage {
         // and removed every `memories` parent reference. If either fails, the
         // resulting CREATE would collide with the live table and abort the
         // whole `Storage::new` open. Fail the migration loudly instead.
-        if !rebuilt_create.contains(&new_table)
-            || rebuilt_create.contains("REFERENCES memories")
-        {
+        if !rebuilt_create.contains(&new_table) || rebuilt_create.contains("REFERENCES memories") {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
                 Some(format!(
@@ -1804,22 +2122,27 @@ impl Storage {
     }
 
     fn migrate_v2(conn: &Connection) -> SqlResult<()> {
-        // Check if namespace column exists in memories table
-        let has_namespace: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info('memories') WHERE name='namespace'",
-            [],
-            |row| row.get(0),
-        )?;
+        // ISS-234 AC-4: legacy-column checks only while the table exists
+        // (pragma_table_info on a missing table returns empty rows, which
+        // would send us into an ALTER on a missing table — hard error).
+        if Self::table_exists(conn, "memories")? {
+            // Check if namespace column exists in memories table
+            let has_namespace: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('memories') WHERE name='namespace'",
+                [],
+                |row| row.get(0),
+            )?;
 
-        if !has_namespace {
-            conn.execute(
-                "ALTER TABLE memories ADD COLUMN namespace TEXT NOT NULL DEFAULT 'default'",
-                [],
-            )?;
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories(namespace)",
-                [],
-            )?;
+            if !has_namespace {
+                conn.execute(
+                    "ALTER TABLE memories ADD COLUMN namespace TEXT NOT NULL DEFAULT 'default'",
+                    [],
+                )?;
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories(namespace)",
+                    [],
+                )?;
+            }
         }
 
         // Check if namespace column exists in hebbian_links table
@@ -2197,20 +2520,37 @@ impl Storage {
         // endpoints but reversed: `mirror.source_id = canonical.target_id
         // AND mirror.target_id = canonical.source_id`.
         //
-        // Namespace lookup is via JOIN on `memories` (the legacy
-        // canonical namespace home). If a hebbian endpoint has no
-        // matching memory row, the COALESCE falls back to '' which
-        // still produces a deterministic tuple ordering — better
-        // than treating it as NULL and silently skipping the row.
-        //
-        // Phase E-0 (ISS-197): deliberately NOT cut to `nodes` — this
-        // dedup migration runs unconditionally (no unified_substrate
-        // guard) and must work against legacy-only connections where
-        // the `nodes` table does not exist (separate-file graph DB +
-        // pre-migration DBs). The namespace lookup here is advisory
-        // (COALESCE '' fallback), so it stays on `memories` until the
-        // table is dropped at T39.
-        conn.execute(
+        // ISS-234 AC-1 (§8.5 reconciliation): the namespace lookup is
+        // TABLE-PRESENCE-DRIVEN so this dedup — which runs unconditionally
+        // during migration — works on every connection state AND every
+        // row-population state:
+        //   - both tables present (mid-migration): COALESCE across BOTH.
+        //     Neither table alone is complete here — T34a stopped the
+        //     legacy `memories` write (new rows live only in `nodes`),
+        //     while unbackfilled legacy rows live only in `memories`.
+        //   - `nodes` only (post-T39 drop): namespace from `nodes`.
+        //   - `memories` only (legacy / pre-unified): from `memories`.
+        //   - neither (separate-file graph DBs): constant '' — the lookup
+        //     is advisory; '' still yields a deterministic tuple ordering.
+        // This removes the migration-ordering dependency that caused the
+        // 212 `no such table: nodes` failures (hardcoded `nodes` while
+        // running before `migrate_unified_nodes`), and is the T39
+        // prerequisite (must survive `DROP TABLE memories`).
+        let has_nodes = Self::table_exists(conn, "nodes")?;
+        let has_memories = Self::table_exists(conn, "memories")?;
+        let ns_expr = match (has_nodes, has_memories) {
+            (true, true) => {
+                "COALESCE((SELECT n.namespace FROM nodes n WHERE n.id = {id}), \
+                          (SELECT m.namespace FROM memories m WHERE m.id = {id}), '')"
+            }
+            (true, false) => "COALESCE((SELECT n.namespace FROM nodes n WHERE n.id = {id}), '')",
+            (false, true) => {
+                "COALESCE((SELECT m.namespace FROM memories m WHERE m.id = {id}), '')"
+            }
+            (false, false) => "''",
+        };
+        let ns_of = |id_col: &str| ns_expr.replace("{id}", id_col);
+        let step1 = format!(
             "UPDATE hebbian_links AS canonical \
              SET strength = MAX(canonical.strength, ( \
                  SELECT mirror.strength FROM hebbian_links AS mirror \
@@ -2238,35 +2578,52 @@ impl Storage {
                    AND mirror.target_id = canonical.source_id \
              ), canonical.created_at)) \
              WHERE \
-               (COALESCE((SELECT m.namespace FROM memories m WHERE m.id = canonical.source_id), ''), canonical.source_id) \
+               ({src_ns}, canonical.source_id) \
                < \
-               (COALESCE((SELECT m.namespace FROM memories m WHERE m.id = canonical.target_id), ''), canonical.target_id) \
+               ({tgt_ns}, canonical.target_id) \
                AND EXISTS ( \
                    SELECT 1 FROM hebbian_links AS mirror \
                    WHERE mirror.source_id = canonical.target_id \
                      AND mirror.target_id = canonical.source_id \
                )",
-            [],
-        )?;
+            src_ns = ns_of("canonical.source_id"),
+            tgt_ns = ns_of("canonical.target_id"),
+        );
+        conn.execute(&step1, [])?;
 
         // Step 2: delete non-canonical rows. Same tuple-ordering rule
-        // as Step 1 — ns-aware via JOIN to memories.
+        // as Step 1 — ns-aware via the same presence-driven source.
         //
         // Pre-ISS-118 this was `DELETE WHERE source_id > target_id`,
         // which incorrectly deleted cross-NS rows where the
         // lower-NS endpoint had a higher id than the cross-namespace
         // endpoint. New rule uses the same `(ns, id)` tuple
         // comparison as the writer, so canonical-side row survives.
-        conn.execute(
+        let step2 = format!(
             "DELETE FROM hebbian_links \
              WHERE \
-               (COALESCE((SELECT m.namespace FROM memories m WHERE m.id = source_id), ''), source_id) \
+               ({src_ns}, source_id) \
                > \
-               (COALESCE((SELECT m.namespace FROM memories m WHERE m.id = target_id), ''), target_id)",
-            [],
-        )?;
+               ({tgt_ns}, target_id)",
+            src_ns = ns_of("source_id"),
+            tgt_ns = ns_of("target_id"),
+        );
+        conn.execute(&step2, [])?;
 
         Ok(())
+    }
+
+    /// True when `name` exists as a table in the main schema. Used by
+    /// migration steps whose SQL must adapt to connection state (ISS-234
+    /// §8.5: hebbian dedup runs before `nodes` is guaranteed to exist,
+    /// and must survive `memories` being dropped at T39).
+    fn table_exists(conn: &Connection, name: &str) -> SqlResult<bool> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     /// Migrate entity tables: add unique constraints needed for upsert operations.
@@ -2291,14 +2648,17 @@ impl Storage {
             "#,
         )?;
 
-        // Add triple_extraction_attempts column to memories
-        match conn.execute(
-            "ALTER TABLE memories ADD COLUMN triple_extraction_attempts INTEGER NOT NULL DEFAULT 0",
-            [],
-        ) {
-            Ok(_) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e),
+        // Add triple_extraction_attempts column to memories (legacy;
+        // skipped post-drop — ISS-234 AC-4)
+        if Self::table_exists(conn, "memories")? {
+            match conn.execute(
+                "ALTER TABLE memories ADD COLUMN triple_extraction_attempts INTEGER NOT NULL DEFAULT 0",
+                [],
+            ) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(e),
+            }
         }
 
         Ok(())
@@ -2442,6 +2802,12 @@ impl Storage {
     /// Uses engram_meta 'fts_cjk_version' to track migration state.
     fn rebuild_fts_if_needed(conn: &Connection) -> SqlResult<()> {
         const FTS_CJK_VERSION: &str = "1";
+
+        // ISS-234 Class-C gating: this rebuilds the LEGACY memories_fts
+        // shadow. Post-T39 (memories dropped) there is nothing to rebuild.
+        if !Self::table_exists(conn, "memories")? {
+            return Ok(());
+        }
 
         let current: Option<String> = conn
             .query_row(
@@ -2678,6 +3044,15 @@ impl Storage {
             record.contradicted_by.as_deref(),
         );
 
+        // ISS-243: promote affect from the attributes JSON into the
+        // queryable nodes.agent_affect / nodes.arousal columns (both are
+        // otherwise NULL/0.0 — the somatic recall channel and any
+        // affect-aware retrieval cannot read a JSON blob). agent_affect
+        // stores a compact `{"valence": f64}` object (TEXT column, matching
+        // its schema role); arousal is the scalar column. Absent affect →
+        // NULL agent_affect + arousal stays at the column default via 0.0.
+        let (affect_json, arousal) = extract_affect_for_columns(merged_attributes.as_deref());
+
         let next_fts_rowid: i64 = tx.query_row(
             "UPDATE fts_rowid_counter
              SET next_value = next_value + 1
@@ -2697,6 +3072,7 @@ impl Storage {
                 working_strength, core_strength, importance,
                 consolidation_count, pinned,
                 source, superseded_by,
+                agent_affect, arousal,
                 fts_rowid
             ) VALUES (
                 ?, 'memory', ?,
@@ -2704,6 +3080,7 @@ impl Storage {
                 ?, '', COALESCE(?, '{}'),
                 ?, ?, ?, ?,
                 ?, ?, ?,
+                ?, ?,
                 ?, ?,
                 ?, ?,
                 ?
@@ -2727,6 +3104,8 @@ impl Storage {
                 record.pinned as i32,
                 record.source,
                 None::<&str>,
+                affect_json.as_deref(),
+                arousal,
                 next_fts_rowid,
             ],
         )?;
@@ -2734,10 +3113,161 @@ impl Storage {
         Ok(rows > 0)
     }
 
-    /// Mirror an UPDATE on the legacy `memories` table onto the
-    /// corresponding `nodes` row (ISS-124, Phase B dual-write for
-    /// the UPDATE family).
+    /// ISS-243 — one-time backfill: promote `valence`/`arousal` from each
+    /// memory node's `attributes` JSON into the queryable `agent_affect` /
+    /// `arousal` columns, for rows written before the ISS-243 write-path
+    /// change. Idempotent (only fills where the column is still unset), so
+    /// re-running is a no-op. Returns `(agent_affect_filled, arousal_filled)`
+    /// row counts.
     ///
+    /// Scope: `node_kind='memory'` rows whose `attributes.valence` /
+    /// `attributes.arousal` are non-null. `agent_affect` is filled only when
+    /// currently NULL (never overwrites a value written by the live path);
+    /// `arousal` is filled only when currently 0.0 (its column default) AND
+    /// the attributes carry a non-zero arousal.
+    /// ISS-185 — directly set a memory node's `confidence` column (eval /
+    /// interoceptive re-appraisal fixtures). Returns rows updated.
+    pub fn set_confidence(&mut self, id: &str, confidence: f64) -> Result<usize, rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE nodes SET confidence = ?2 WHERE id = ?1 AND node_kind = 'memory'",
+            rusqlite::params![id, confidence],
+        )
+    }
+
+    /// ISS-185 — mark a memory node as contradicted-by another (drives the
+    /// 30% reliability reduction in `confidence::content_reliability`).
+    /// Stored via the ISS-119 `_legacy_contradicted_by` attributes shim so
+    /// the unified read path reconstructs `MemoryRecord.contradicted_by`.
+    /// Returns rows updated.
+    pub fn set_contradicted_by(
+        &mut self,
+        id: &str,
+        other: &str,
+    ) -> Result<usize, rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE nodes SET attributes = json_set( \
+                 COALESCE(attributes, '{}'), '$._legacy_contradicted_by', ?2) \
+             WHERE id = ?1 AND node_kind = 'memory'",
+            rusqlite::params![id, other],
+        )
+    }
+
+    /// ISS-243 — directly set a memory node's affect columns
+    /// (`agent_affect` = `{"valence": v}`, `arousal`). Used by callers that
+    /// learn affect after storage (e.g. an interoceptive re-appraisal) and
+    /// by eval fixtures. Returns rows updated (0 if the id is absent).
+    pub fn set_affect(
+        &mut self,
+        id: &str,
+        valence: f64,
+        arousal: f64,
+    ) -> Result<usize, rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE nodes SET agent_affect = json_object('valence', ?2), arousal = ?3 \
+             WHERE id = ?1 AND node_kind = 'memory'",
+            rusqlite::params![id, valence, arousal],
+        )
+    }
+
+    pub fn backfill_affect_columns(&mut self) -> Result<(usize, usize), rusqlite::Error> {        let tx = self.conn.transaction()?;
+        let affect_filled = tx.execute(
+            "UPDATE nodes \
+             SET agent_affect = json_object('valence', \
+                     json_extract(attributes, '$.valence')) \
+             WHERE node_kind = 'memory' \
+               AND agent_affect IS NULL \
+               AND json_extract(attributes, '$.valence') IS NOT NULL",
+            [],
+        )?;
+        let arousal_filled = tx.execute(
+            "UPDATE nodes \
+             SET arousal = json_extract(attributes, '$.arousal') \
+             WHERE node_kind = 'memory' \
+               AND arousal = 0.0 \
+               AND json_extract(attributes, '$.arousal') IS NOT NULL \
+               AND json_extract(attributes, '$.arousal') <> 0.0",
+            [],
+        )?;
+        tx.commit()?;
+        Ok((affect_filled, arousal_filled))
+    }
+
+    /// ISS-243 fix#2 — batch-load per-memory affect fingerprints for the
+    /// Affective plan's `affect_snapshot` (design PART E.2). For each id:
+    /// - `somatic_fingerprint` BLOB present → `from_le_bytes` (the full
+    ///   8-dim interoceptive fingerprint, when it ever gets written);
+    /// - else `agent_affect.valence` present → PARTIAL reconstruction
+    ///   `[valence, arousal, 0, 0, 0, 0, 0, 0]` (cosine over zero-padded
+    ///   dims degenerates to the valence-arousal plane — Russell circumplex);
+    /// - else → no entry (map lacks the key → caller keeps `None` → the
+    ///   plan scores affect_similarity 0.0, byte-identical to pre-fix).
+    ///
+    /// Rows with valence == 0.0 AND arousal == 0.0 (neutral / no signal)
+    /// yield NO entry — a zero vector has undefined cosine, and "no affect
+    /// data" is not "neutral affect".
+    pub fn affect_fingerprint_for(
+        &self,
+        ids: &[String],
+    ) -> Result<
+        std::collections::HashMap<String, crate::graph::affect::SomaticFingerprint>,
+        rusqlite::Error,
+    > {
+        use crate::graph::affect::SomaticFingerprint;
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = std::iter::repeat("?")
+            .take(ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, somatic_fingerprint, \
+                    CAST(json_extract(agent_affect, '$.valence') AS REAL) AS v, \
+                    arousal \
+             FROM nodes WHERE id IN ({placeholders})"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            let id: String = row.get(0)?;
+            let blob: Option<Vec<u8>> = row.get(1)?;
+            let valence: Option<f64> = row.get(2)?;
+            let arousal: f64 = row.get(3)?;
+            Ok((id, blob, valence, arousal))
+        })?;
+        for r in rows {
+            let (id, blob, valence, arousal) = r?;
+            let fp = if let Some(bytes) = blob {
+                SomaticFingerprint::from_le_bytes(&bytes).ok()
+            } else if let Some(v) = valence {
+                // Skip pure-neutral no-signal rows (v==0 && arousal==0).
+                if v == 0.0 && arousal == 0.0 {
+                    None
+                } else {
+                    Some(SomaticFingerprint([
+                        v as f32,
+                        arousal as f32,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ]))
+                }
+            } else {
+                None
+            };
+            if let Some(fp) = fp {
+                out.insert(id, fp);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Mirror an UPDATE on the legacy `memories` table onto the
     /// **Caller contract**: must be invoked inside the same
     /// transaction that ran the legacy `UPDATE memories ...` so the
     /// two writes are atomic. If the `nodes` row does not exist
@@ -3543,15 +4073,19 @@ impl Storage {
         self.conn
             .execute("DELETE FROM memories WHERE id = ?", params![id])?;
 
-        // ISS-126: dual-DELETE on the unified substrate.
+        // ISS-126 + ISS-246: dual-DELETE on the unified substrate.
         //
-        // 1. Drop edges that reference this node (FK is ON DELETE
-        //    RESTRICT, so the nodes row can't be deleted while
-        //    edges still point at it). source_memory_id is a soft
-        //    reference — we don't NULL it here because the column
-        //    is nullable and a missing parent already encodes
-        //    "memory was deleted". Same for invalidated_by /
-        //    supersedes (edge-to-edge references).
+        // First resolve the two provenance referrers that block the node
+        // DELETE (graph_edges.memory_id RESTRICT + edges.source_memory_id;
+        // NO ACTION also blocks non-deferred). This is a FORGET → detach
+        // (NULL), not delete: the entity-level facts survive with a cleared
+        // provenance anchor. (The prior comment claiming source_memory_id is
+        // a "soft reference" we needn't NULL was wrong — NO ACTION blocks.)
+        Self::resolve_node_referrers(&self.conn, id, NodeReferrerMode::Detach)?;
+
+        // Drop edges that reference this node via source_id/target_id (FK is
+        // ON DELETE RESTRICT). invalidated_by / supersedes (edge-to-edge)
+        // are handled by their own cascade.
         self.conn.execute(
             "DELETE FROM edges WHERE source_id = ? OR target_id = ?",
             params![id, id],
@@ -3701,24 +4235,23 @@ impl Storage {
     /// Record an access for a memory.
     pub fn record_access(&mut self, id: &str) -> Result<(), rusqlite::Error> {
         self.conn.execute(
-            "INSERT INTO access_log (memory_id, accessed_at) VALUES (?, ?)",
-            params![id, now_f64()],
+            "INSERT INTO access_log (memory_id, accessed_at, source) VALUES (?, ?, ?)",
+            params![id, now_f64(), self.access_source.as_str()],
         )?;
         Ok(())
     }
 
     /// Get all access timestamps for a memory.
+    ///
+    /// ISS-252: this is the ACT-R input, so it returns **user** accesses
+    /// only, with bursts closer than [`ACCESS_COALESCE_SECS`] collapsed to
+    /// their first. Background rows stay in the table for observability.
     pub fn get_access_times(&self, id: &str) -> Result<Vec<DateTime<Utc>>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT accessed_at FROM access_log WHERE memory_id = ? ORDER BY accessed_at",
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT accessed_at FROM access_log WHERE memory_id = ? AND source = 'user' ORDER BY accessed_at",
         )?;
-
-        let rows = stmt.query_map(params![id], |row| {
-            let ts: f64 = row.get(0)?;
-            Ok(f64_to_datetime(ts))
-        })?;
-
-        rows.collect()
+        let ts: Vec<f64> = stmt.query_map(params![id], |row| row.get::<_, f64>(0))?.collect::<Result<_, _>>()?;
+        Ok(coalesce_accesses(&ts).into_iter().map(f64_to_datetime).collect())
     }
 
     /// Full-text search using FTS5.
@@ -3743,7 +4276,7 @@ impl Storage {
     ) -> Result<Vec<MemoryRecord>, rusqlite::Error> {
         // Tokenize CJK text first, then split like unicode61 for FTS alignment
         let tokenized = tokenize_cjk_boundaries(query);
-        let words = tokenize_like_unicode61(&tokenized);
+        let words = fts_query_terms(&tokenize_like_unicode61(&tokenized));
         if words.is_empty() {
             return Ok(vec![]);
         }
@@ -3812,7 +4345,7 @@ impl Storage {
         limit: usize,
     ) -> Result<Vec<(MemoryRecord, f64)>, rusqlite::Error> {
         let tokenized = tokenize_cjk_boundaries(query);
-        let words = tokenize_like_unicode61(&tokenized);
+        let words = fts_query_terms(&tokenize_like_unicode61(&tokenized));
         if words.is_empty() {
             return Ok(vec![]);
         }
@@ -4123,6 +4656,17 @@ impl Storage {
 
     /// Decay all Hebbian links by a factor.
     pub fn decay_hebbian_links(&mut self, factor: f64) -> Result<usize, rusqlite::Error> {
+        /// ISS-241: tracking rows (strength=0, co-activation count below the
+        /// formation threshold) are outside the decay contract — decay
+        /// multiplies `strength > 0` only and prunes at <0.1, so
+        /// zero-strength rows were IMMORTAL (78% of the production table).
+        /// A pair that co-activated once or twice but never reached the
+        /// threshold within this window is noise; if it ever fires again it
+        /// re-tracks from zero (one INSERT — cheap). 30 days, measured from
+        /// the row's first co-activation (`created_at`; the tracking UPDATE
+        /// deliberately does not refresh it, so this is a hard age cap).
+        const TRACKING_TTL_SECS: f64 = 30.0 * 86_400.0;
+
         let tx = self.conn.transaction()?;
 
         // Legacy side
@@ -4133,6 +4677,15 @@ impl Storage {
         let pruned = tx.execute(
             "DELETE FROM hebbian_links WHERE strength > 0 AND strength < 0.1",
             [],
+        )?;
+
+        // ISS-241: expire stale tracking rows (legacy table only — the
+        // unified edges mirror has no zero-weight rows; the first
+        // co-activation already writes weight=0.1 there).
+        let expired = tx.execute(
+            "DELETE FROM hebbian_links \
+             WHERE strength = 0 AND created_at < ?1",
+            params![now_f64() - TRACKING_TTL_SECS],
         )?;
 
         // ISS-116: unified-edges mirror. `edges.weight` plays the role
@@ -4151,7 +4704,7 @@ impl Storage {
         )?;
 
         tx.commit()?;
-        Ok(pruned)
+        Ok(pruned + expired)
     }
 
     /// Transfer Hebbian links from donor to target during merge.
@@ -4339,6 +4892,15 @@ impl Storage {
             [],
         )?;
 
+        // ISS-241: expire stale tracking rows — same TTL policy as
+        // `decay_hebbian_links` (this differential variant is what the
+        // production consolidation cycle actually calls).
+        let expired = tx.execute(
+            "DELETE FROM hebbian_links \
+             WHERE strength = 0 AND created_at < ?1",
+            params![now_f64() - 30.0 * 86_400.0],
+        )?;
+
         // ISS-116: unified-edges mirror. `signal_source` lives inside
         // `edges.attributes` (JSON); `json_extract` gives the predicate
         // selectivity needed to apply the same CASE WHEN. This is
@@ -4361,7 +4923,7 @@ impl Storage {
         )?;
 
         tx.commit()?;
-        Ok(pruned)
+        Ok(pruned + expired)
     }
 
     fn row_to_record(
@@ -4453,11 +5015,16 @@ impl Storage {
             .conn
             .unchecked_transaction()
             .map_err(SupersessionError::Db)?;
-        tx.execute(
-            "UPDATE memories SET superseded_by = ? WHERE id = ?",
-            params![new_id, old_id],
-        )
-        .map_err(SupersessionError::Db)?;
+        // ISS-234 Class-B gating: the legacy arm only while the table
+        // exists (post-T39 drop it's gone; pre-drop under unified the
+        // UPDATE is a harmless 0-row no-op on the absent row).
+        if Self::table_exists(&self.conn, "memories").map_err(SupersessionError::Db)? {
+            tx.execute(
+                "UPDATE memories SET superseded_by = ? WHERE id = ?",
+                params![new_id, old_id],
+            )
+            .map_err(SupersessionError::Db)?;
+        }
         tx.execute(
             "UPDATE nodes SET superseded_by = ?, updated_at = ? \
              WHERE id = ? AND node_kind = 'memory'",
@@ -4524,13 +5091,18 @@ impl Storage {
             // inside the same savepoint, so partial failure rolls back
             // both legacy and unified state atomically.
             let now = datetime_to_f64(&chrono::Utc::now());
+            // ISS-234 Class-B gating (see `supersede`).
+            let has_memories =
+                Self::table_exists(&self.conn, "memories").map_err(SupersessionError::Db)?;
             for &old_id in old_ids {
-                self.conn
-                    .execute(
-                        "UPDATE memories SET superseded_by = ? WHERE id = ?",
-                        params![new_id, old_id],
-                    )
-                    .map_err(SupersessionError::Db)?;
+                if has_memories {
+                    self.conn
+                        .execute(
+                            "UPDATE memories SET superseded_by = ? WHERE id = ?",
+                            params![new_id, old_id],
+                        )
+                        .map_err(SupersessionError::Db)?;
+                }
                 self.conn
                     .execute(
                         "UPDATE nodes SET superseded_by = ?, updated_at = ? \
@@ -4573,11 +5145,14 @@ impl Storage {
             .conn
             .unchecked_transaction()
             .map_err(SupersessionError::Db)?;
-        tx.execute(
-            "UPDATE memories SET superseded_by = '' WHERE id = ?",
-            params![id],
-        )
-        .map_err(SupersessionError::Db)?;
+        // ISS-234 Class-B gating (see `supersede`).
+        if Self::table_exists(&self.conn, "memories").map_err(SupersessionError::Db)? {
+            tx.execute(
+                "UPDATE memories SET superseded_by = '' WHERE id = ?",
+                params![id],
+            )
+            .map_err(SupersessionError::Db)?;
+        }
         tx.execute(
             "UPDATE nodes SET superseded_by = NULL, updated_at = ? \
              WHERE id = ? AND node_kind = 'memory'",
@@ -4665,7 +5240,7 @@ impl Storage {
     ) -> Result<Vec<MemoryRecord>, rusqlite::Error> {
         // Tokenize CJK text first, then split like unicode61 for FTS alignment
         let tokenized = tokenize_cjk_boundaries(query);
-        let words = tokenize_like_unicode61(&tokenized);
+        let words = fts_query_terms(&tokenize_like_unicode61(&tokenized));
         if words.is_empty() {
             return Ok(vec![]);
         }
@@ -5163,6 +5738,65 @@ impl Storage {
         Ok(())
     }
 
+    /// ISS-246 — resolve the two provenance referrers of a node before it is
+    /// DELETEd from `nodes`, so the delete does not FK-fail. Both
+    /// `graph_edges.memory_id` (ON DELETE RESTRICT) and
+    /// `edges.source_memory_id` (NO ACTION — blocks like RESTRICT for
+    /// non-deferred FKs, verified) point at memory nodes and are cleaned by
+    /// NEITHER delete path, crashing any node delete on a pipeline-pool
+    /// graph. These referrers are provenance ("which memory this fact/edge
+    /// was learned from"), NOT the fact itself — so they are repointed
+    /// (merge) or detached (forget), never bulk-deleted.
+    ///
+    /// Runs inside the caller's transaction. Idempotent (re-run matches 0
+    /// rows). Does not touch `edges.source_id`/`target_id` — that policy is
+    /// owned by each delete path.
+    fn resolve_node_referrers(
+        conn: &rusqlite::Connection,
+        node_id: &str,
+        mode: NodeReferrerMode<'_>,
+    ) -> Result<(), rusqlite::Error> {
+        match mode {
+            NodeReferrerMode::Detach => {
+                conn.execute(
+                    "UPDATE graph_edges SET memory_id = NULL WHERE memory_id = ?1",
+                    params![node_id],
+                )?;
+                conn.execute(
+                    "UPDATE edges SET source_memory_id = NULL WHERE source_memory_id = ?1",
+                    params![node_id],
+                )?;
+            }
+            NodeReferrerMode::Repoint(keep) => {
+                conn.execute(
+                    "UPDATE graph_edges SET memory_id = ?2 WHERE memory_id = ?1",
+                    params![node_id, keep],
+                )?;
+                conn.execute(
+                    "UPDATE edges SET source_memory_id = ?2 WHERE source_memory_id = ?1",
+                    params![node_id, keep],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// ISS-246 — public entry for the MERGE path: repoint a donor node's
+    /// provenance referrers (`graph_edges.memory_id`, `edges.source_memory_id`)
+    /// to the surviving `keep` node before the donor is hard-deleted, so the
+    /// donor's provenance follows its merged content (preserves the Factual
+    /// plan's memory-seed path). Runs in its own transaction; idempotent.
+    pub fn repoint_node_referrers(
+        &mut self,
+        donor: &str,
+        keep: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let tx = self.conn.transaction()?;
+        Self::resolve_node_referrers(&tx, donor, NodeReferrerMode::Repoint(keep))?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Hard delete a memory and every dependent row across both the
     /// legacy schema and the v0.4 unified substrate.
     ///
@@ -5215,6 +5849,12 @@ impl Storage {
     pub fn hard_delete_cascade(&mut self, id: &str) -> Result<(), rusqlite::Error> {
         let tx = self.conn.transaction()?;
 
+        // ISS-246: make the node safe to DELETE by resolving the two
+        // provenance referrers (graph_edges.memory_id RESTRICT +
+        // edges.source_memory_id) that neither delete path cleaned. This is
+        // a FORGET — the memory is genuinely gone, so provenance detaches
+        // (NULL), it does not block. Fact rows survive with a cleared anchor.
+        Self::resolve_node_referrers(&tx, id, NodeReferrerMode::Detach)?;
         // --- Legacy side: clear dependents first ---
         tx.execute(
             "DELETE FROM memory_embeddings WHERE memory_id = ?1",
@@ -5252,6 +5892,18 @@ impl Storage {
         )?;
         tx.execute(
             "DELETE FROM edges WHERE edge_kind = 'associative' \
+             AND (source_id = ?1 OR target_id = ?1)",
+            params![id],
+        )?;
+        // ISS-245 — a distinct_instance_of sibling edge relates two memory
+        // nodes; when either endpoint is hard-deleted (e.g. merged away in
+        // reconcile), the sibling relation is meaningless and must be
+        // removed BEFORE the node DELETE, or the ON DELETE RESTRICT FK on
+        // edges.source_id/target_id blocks the cascade. Both directions
+        // (symmetric relation, normalized storage still needs OR-match).
+        tx.execute(
+            "DELETE FROM edges WHERE edge_kind = 'structural' \
+             AND predicate = 'distinct_instance_of' \
              AND (source_id = ?1 OR target_id = ?1)",
             params![id],
         )?;
@@ -6931,8 +7583,15 @@ impl Storage {
     /// canonical `entity_relations` shim: the LoCoMo graph collapses most
     /// fine-grained relations into `related_to` object literals/nodes, and the
     /// answerable set ("Audrey's pets: Pepper, Precious, Panda") lives in that
-    /// flat bag. The LLM bucketing pass (synthesis::entity_sets) is responsible
-    /// for separating genuine attribute-sets from noise — SQL cannot.
+    /// flat bag.
+    ///
+    /// Subject purity (ISS-201 FIX C): only entities classified as `person` or
+    /// `organization` (via `entity_type`, falling back to a string
+    /// `_legacy_kind`) are considered. Phrase/abstract subjects ("art's
+    /// outcomes", "running's benefits") synthesize into unanswerable noise
+    /// sets, so they are excluded at the SQL gate. The downstream LLM bucketing
+    /// pass (synthesis::entity_sets) still separates genuine attribute-sets
+    /// from residual noise among the surviving person/org subjects.
     ///
     /// `object_text` is the target entity's `content` when the edge points at a
     /// node, else the raw `target_literal` (JSON-decoded to its string form when
@@ -6951,6 +7610,26 @@ impl Storage {
         } else {
             ""
         };
+        // ISS-201 lever-(b) FIX C — subject purity gate.
+        //
+        // Synthesizing a set over a phrase/abstract entity ("art's outcomes",
+        // "family's emotions", "running's benefits") produces noise: the
+        // resulting set-memory is a bag of unanswerable concept literals that
+        // distracts retrieval without ever matching a gold answer. The
+        // same-seed A/B (STAMP 20260617T154434Z) measured 9/15 esets as such
+        // garbage; the lever was only +1.32pp *despite* them, with 3 of the 3
+        // losses being concept-set distractors.
+        //
+        // Genuine answerable sets ("Melanie's hobbies", "Caroline's support
+        // resources") are anchored on a `person` or `organization` subject.
+        // We gate on the entity's classified type — `entity_type` (the v2
+        // field), falling back to `_legacy_kind` (the legacy string). When
+        // `_legacy_kind` is the nested `{"other":"unknown"}` object,
+        // `json_extract` yields a JSON blob that matches neither literal, so
+        // those unclassified entities are correctly excluded.
+        //
+        // This is an unconditional purity fix, not a tunable: a phrase-entity
+        // set has no legitimate use, so there is no flag to keep it.
         let subj_sql = format!(
             r#"
             SELECT s.id, s.content,
@@ -6961,6 +7640,10 @@ impl Storage {
             LEFT JOIN nodes t ON t.id = e.target_id
             WHERE e.edge_kind = 'structural'
               AND s.deleted_at IS NULL
+              AND COALESCE(
+                    json_extract(s.attributes, '$.entity_type'),
+                    json_extract(s.attributes, '$._legacy_kind')
+                  ) IN ('person', 'organization')
               {ns_clause}
             GROUP BY s.id, s.content
             HAVING deg >= ?1 AND objs >= ?2
@@ -6969,9 +7652,8 @@ impl Storage {
         );
         let mut subj_stmt = self.conn.prepare(&subj_sql)?;
         let subjects: Vec<(String, String)> = {
-            let map = |row: &rusqlite::Row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            };
+            let map =
+                |row: &rusqlite::Row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
             let rows = if let Some(ns) = namespace {
                 subj_stmt.query_map(
                     params![min_degree as i64, min_objects as i64, 0i64, ns],
@@ -7002,15 +7684,13 @@ impl Storage {
 
         let mut out = Vec::with_capacity(subjects.len());
         for (entity_id, entity_name) in subjects {
-            let rows = obj_stmt.query_map(
-                params![entity_id, max_objects_per_entity as i64],
-                |row| {
+            let rows =
+                obj_stmt.query_map(params![entity_id, max_objects_per_entity as i64], |row| {
                     let predicate: String = row.get(0)?;
                     let raw_obj: String = row.get(1)?;
                     let src: Option<String> = row.get(2)?;
                     Ok((predicate, decode_object_literal(&raw_obj), src))
-                },
-            )?;
+                })?;
             let objects: Vec<EntitySetObject> = rows
                 .filter_map(|r| r.ok())
                 .filter(|(_, obj, _)| !obj.trim().is_empty())
@@ -7026,6 +7706,184 @@ impl Storage {
                     entity_name,
                     objects,
                 });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Gather temporal-chain candidates (memory-consolidation-reasoning §5.3).
+    ///
+    /// Sibling of [`gather_entity_set_candidates`], but projects **dated
+    /// events** from `occurred_on` literal edges (ISS-204), not `(predicate,
+    /// object)` attribute triples. For each qualifying subject it returns the
+    /// subject's events **sorted ascending by `occurred_at`** (ISO date string,
+    /// so lexicographic == chronological), ready for the deterministic chain
+    /// template.
+    ///
+    /// ## Gate (mechanical, no LLM — design §5.2)
+    /// 1. **Subject purity:** subject entity is classified `person` or
+    ///    `organization` (same gate as entity-set; phrase/abstract subjects
+    ///    excluded). Reads `entity_type` then falls back to `_legacy_kind`.
+    /// 2. **Point-precision:** every event comes from an `occurred_on` edge,
+    ///    which ISS-204 only emits for `Day`/`Exact` marks (`Range`/`Approx`/
+    ///    `Vague` are never written as `occurred_on`), so the date is always a
+    ///    single orderable point. No precision check is needed here — the edge
+    ///    layer already enforced it.
+    /// 3. **≥2 events:** a 1-event "chain" has no compose value, so subjects
+    ///    with fewer than 2 `occurred_on` edges are dropped (`HAVING deg >= 2`).
+    ///
+    /// `event_text` is the **provenance memory's content** (`source_memory_id`
+    /// → `nodes.content`), because the edge object is the date literal, not the
+    /// event description. Edges with NULL provenance are skipped (no event text
+    /// to render). `min_events` (≥2) lets callers raise the floor.
+    pub fn gather_temporal_chain_candidates(
+        &self,
+        namespace: Option<&str>,
+        min_events: usize,
+        max_events_per_subject: usize,
+    ) -> Result<Vec<TemporalChainCandidate>, rusqlite::Error> {
+        let min_events = min_events.max(2); // a chain needs at least 2 events
+        let ns_clause = if namespace.is_some() {
+            "AND s.namespace = ?3"
+        } else {
+            ""
+        };
+
+        // 1. Subjects with >= min_events `occurred_on` edges and a person/org
+        //    classification.
+        let subj_sql = format!(
+            r#"
+            SELECT s.id, s.content,
+                   COUNT(*) AS deg
+            FROM edges e
+            JOIN nodes s ON s.id = e.source_id AND s.node_kind = 'entity'
+            JOIN nodes m ON m.id = e.source_memory_id AND m.node_kind = 'memory'
+                        AND m.deleted_at IS NULL AND m.content IS NOT NULL
+            WHERE e.edge_kind = 'structural'
+              AND e.predicate = 'occurred_on'
+              AND e.source_memory_id IS NOT NULL
+              AND e.target_literal IS NOT NULL
+              AND s.deleted_at IS NULL
+              AND COALESCE(
+                    json_extract(s.attributes, '$.entity_type'),
+                    json_extract(s.attributes, '$._legacy_kind')
+                  ) IN ('person', 'organization')
+              {ns_clause}
+            GROUP BY s.id, s.content
+            HAVING deg >= ?1
+            ORDER BY deg DESC
+            "#
+        );
+        let mut subj_stmt = self.conn.prepare(&subj_sql)?;
+        let subjects: Vec<(String, String)> = {
+            let map =
+                |row: &rusqlite::Row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+            let rows = if let Some(ns) = namespace {
+                subj_stmt.query_map(params![min_events as i64, 0i64, ns], map)?
+            } else {
+                subj_stmt.query_map(params![min_events as i64], map)?
+            };
+            rows.filter_map(|r| r.ok()).collect()
+        };
+
+        // 2. For each subject, pull its `occurred_on` edges sorted by date
+        //    (ASC = chronological), joining the provenance memory for the event
+        //    text. Ties on date are broken by source_memory_id for determinism
+        //    (co-listed, never dropped — design §5.2).
+        let mut ev_stmt = self.conn.prepare(
+            r#"
+            SELECT e.target_literal AS occurred_at,
+                   m.content        AS event_text,
+                   e.source_memory_id
+            FROM edges e
+            JOIN nodes m ON m.id = e.source_memory_id AND m.node_kind = 'memory'
+            WHERE e.edge_kind = 'structural'
+              AND e.predicate = 'occurred_on'
+              AND e.source_id = ?1
+              AND e.source_memory_id IS NOT NULL
+              AND e.target_literal IS NOT NULL
+              AND m.content IS NOT NULL
+              AND m.deleted_at IS NULL
+            ORDER BY e.target_literal ASC, e.source_memory_id ASC
+            LIMIT ?2
+            "#,
+        )?;
+
+        let mut out = Vec::with_capacity(subjects.len());
+        for (subject_entity_id, subject_name) in subjects {
+            let rows = ev_stmt.query_map(
+                params![subject_entity_id, max_events_per_subject as i64],
+                |row| {
+                    let occurred_at: String = row.get(0)?;
+                    let event_text: String = row.get(1)?;
+                    let src: Option<String> = row.get(2)?;
+                    Ok((decode_object_literal(&occurred_at), event_text, src))
+                },
+            )?;
+            let events: Vec<TemporalChainEvent> = rows
+                .filter_map(|r| r.ok())
+                .filter(|(date, text, _)| !date.trim().is_empty() && !text.trim().is_empty())
+                .map(
+                    |(occurred_at, event_text, source_memory_id)| TemporalChainEvent {
+                        occurred_at,
+                        event_text,
+                        source_memory_id,
+                    },
+                )
+                .collect();
+            if events.len() >= min_events {
+                out.push(TemporalChainCandidate {
+                    subject_entity_id,
+                    subject_name,
+                    events,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// mcr-t5 — list existing temporal-chain node ids together with the subject
+    /// entity each was composed for, so the synthesis driver can garbage-collect
+    /// chains whose subject no longer qualifies (design §5.2a: "all sources gone
+    /// → chain gone").
+    ///
+    /// Returns `(chain_node_id, subject_entity_id)` pairs. The subject entity id
+    /// is read from the chain node's `attributes.entity_id` (written by the
+    /// composer in `emit_chain`); rows missing that field are skipped (they were
+    /// not written by this composer).
+    pub fn list_temporal_chain_node_ids(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<Vec<(String, String)>, rusqlite::Error> {
+        let (sql, has_ns) = match namespace {
+            Some(_) => (
+                "SELECT id, json_extract(attributes, '$.entity_id') \
+                 FROM nodes \
+                 WHERE node_kind = 'memory' AND id LIKE 'tchain-%' \
+                   AND deleted_at IS NULL AND namespace = ?1",
+                true,
+            ),
+            None => (
+                "SELECT id, json_extract(attributes, '$.entity_id') \
+                 FROM nodes \
+                 WHERE node_kind = 'memory' AND id LIKE 'tchain-%' \
+                   AND deleted_at IS NULL",
+                false,
+            ),
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let map =
+            |row: &rusqlite::Row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?));
+        let rows = if has_ns {
+            stmt.query_map(params![namespace.unwrap()], map)?
+        } else {
+            stmt.query_map([], map)?
+        };
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, ent) = r?;
+            if let Some(entity_id) = ent {
+                out.push((id, entity_id));
             }
         }
         Ok(out)
@@ -7418,10 +8276,14 @@ impl Storage {
         )?;
 
         let metadata_str = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_string());
-        self.conn.execute(
-            "UPDATE memories SET content = ?, importance = ?, metadata = ? WHERE id = ?",
-            params![merged_content, merged_importance, metadata_str, existing_id],
-        )?;
+        // ISS-234 Class-B gating: legacy arm only while the table exists.
+        // The nodes mirror below is the durable write post-T39.
+        if Self::table_exists(&self.conn, "memories")? {
+            self.conn.execute(
+                "UPDATE memories SET content = ?, importance = ?, metadata = ? WHERE id = ?",
+                params![merged_content, merged_importance, metadata_str, existing_id],
+            )?;
+        }
 
         // Phase E-0 (ISS-197) / Phase B gap fix: mirror the merge result
         // onto the unified `nodes` row so node-backed reads (Storage::get,
@@ -7840,30 +8702,37 @@ impl Storage {
             ],
         )?;
 
-        self.conn.execute(
-            r#"INSERT INTO memories (
+        // ISS-234 Class-B gating: the legacy insight write (memories +
+        // its FTS shadow) only while the table exists. Post-T39 drop the
+        // nodes insert above is the sole store.
+        if Self::table_exists(&self.conn, "memories")? {
+            self.conn.execute(
+                r#"INSERT INTO memories (
                 id, content, memory_type, importance, layer,
                 working_strength, core_strength, source, created_at,
                 last_consolidated, consolidation_count, pinned, metadata, namespace
             ) VALUES (?1, ?2, ?3, ?4, 'core', 0.5, 0.5, 'synthesis', ?5, NULL, 0, 0, ?6, 'default')"#,
-            params![id, content, memory_type, importance, now, metadata],
-        )?;
+                params![id, content, memory_type, importance, now, metadata],
+            )?;
+        }
         // Record initial access
         self.conn.execute(
             "INSERT INTO access_log (memory_id, accessed_at) VALUES (?, ?)",
             params![id, now],
         )?;
-        // Insert into FTS
-        let rowid: i64 = self.conn.query_row(
-            "SELECT rowid FROM memories WHERE id = ?",
-            params![id],
-            |row| row.get(0),
-        )?;
-        let tokenized = tokenize_cjk_boundaries(content);
-        self.conn.execute(
-            "INSERT INTO memories_fts(rowid, content) VALUES (?, ?)",
-            params![rowid, tokenized],
-        )?;
+        // Insert into legacy FTS (shadow of the memories row above).
+        if Self::table_exists(&self.conn, "memories")? {
+            let rowid: i64 = self.conn.query_row(
+                "SELECT rowid FROM memories WHERE id = ?",
+                params![id],
+                |row| row.get(0),
+            )?;
+            let tokenized = tokenize_cjk_boundaries(content);
+            self.conn.execute(
+                "INSERT INTO memories_fts(rowid, content) VALUES (?, ?)",
+                params![rowid, tokenized],
+            )?;
+        }
 
         Ok(())
     }
@@ -7939,10 +8808,8 @@ impl Storage {
                     |r| r.get::<_, i64>(0),
                 ) {
                     let tok = tokenize_cjk_boundaries(content);
-                    self.conn.execute(
-                        "DELETE FROM memories_fts WHERE rowid = ?1",
-                        params![rowid],
-                    )?;
+                    self.conn
+                        .execute("DELETE FROM memories_fts WHERE rowid = ?1", params![rowid])?;
                     self.conn.execute(
                         "INSERT INTO memories_fts(rowid, content) VALUES (?1, ?2)",
                         params![rowid, tok],
@@ -7976,28 +8843,33 @@ impl Storage {
                 "#,
                 params![id, content, metadata, now, importance, next_fts_rowid, ns],
             )?;
-            self.conn.execute(
-                r#"INSERT INTO memories (
+            // ISS-234 Class-B gating: legacy arm only while the table exists.
+            if Self::table_exists(&self.conn, "memories")? {
+                self.conn.execute(
+                    r#"INSERT INTO memories (
                     id, content, memory_type, importance, layer,
                     working_strength, core_strength, source, created_at,
                     last_consolidated, consolidation_count, pinned, metadata, namespace
                 ) VALUES (?1, ?2, 'factual', ?3, 'core', 0.5, 0.5, 'entity_set', ?4, NULL, 0, 0, ?5, ?6)"#,
-                params![id, content, importance, now, metadata, ns],
-            )?;
+                    params![id, content, importance, now, metadata, ns],
+                )?;
+            }
             self.conn.execute(
                 "INSERT INTO access_log (memory_id, accessed_at) VALUES (?, ?)",
                 params![id, now],
             )?;
-            let rowid: i64 = self.conn.query_row(
-                "SELECT rowid FROM memories WHERE id = ?",
-                params![id],
-                |row| row.get(0),
-            )?;
-            let tokenized = tokenize_cjk_boundaries(content);
-            self.conn.execute(
-                "INSERT INTO memories_fts(rowid, content) VALUES (?, ?)",
-                params![rowid, tokenized],
-            )?;
+            if Self::table_exists(&self.conn, "memories")? {
+                let rowid: i64 = self.conn.query_row(
+                    "SELECT rowid FROM memories WHERE id = ?",
+                    params![id],
+                    |row| row.get(0),
+                )?;
+                let tokenized = tokenize_cjk_boundaries(content);
+                self.conn.execute(
+                    "INSERT INTO memories_fts(rowid, content) VALUES (?, ?)",
+                    params![rowid, tokenized],
+                )?;
+            }
             Ok(())
         })();
 
@@ -8011,6 +8883,315 @@ impl Storage {
         }
         result
     }
+
+    /// Link a synthesized entity-set memory to its subject entity in the
+    /// memory↔entity provenance graph (ISS-201 lever-(b) FIX A).
+    ///
+    /// ## Why this exists
+    /// The set-memory ("Melanie's hobbies: painting, running, …") wins at the
+    /// **vector recall** layer (its cosine ranks #1 for the matching list
+    /// query, measured 0.7550 for conv-26-q15). But it enters fusion with a
+    /// **graph_score of 0.0** because it has no edge to the subject entity:
+    /// `FACTUAL_REWEIGHT v2` weights the graph channel at 0.30, so a
+    /// graph-disconnected candidate is reweighted *down* and buried before the
+    /// cross-encoder ever reranks it. Wiring one mention row into
+    /// `graph_memory_entity_mentions` makes the factual plan's
+    /// `memories_mentioning_entity()` (graph/store.rs) seed the set-memory as a
+    /// 0-hop neighbour of the subject — `graph_score(hops=0) = 1.0` — so its
+    /// already-#1 cosine now rides a full graph score into top-10.
+    ///
+    /// ## Identity contract
+    /// `entity_node_id` is the entity **node** id, which is
+    /// `canonical_entity_id(name, namespace).to_string()` — a UUIDv5 string
+    /// (see `generate_entity_id`). The provenance table keys entities by the
+    /// raw 16-byte UUID (`graph_entities.id` BLOB, queried via
+    /// `entity.as_bytes()` in `memories_mentioning_entity`), so we parse the
+    /// string and store its bytes — the same value, no remapping.
+    ///
+    /// ## FK safety
+    /// `entity_id` has `REFERENCES graph_entities(id) ON DELETE RESTRICT`. A
+    /// candidate whose entity node has no `graph_entities` row (schema drift,
+    /// a merged-away entity GC'd from the entity table) would fail the FK and
+    /// abort the surrounding consolidation transaction. We therefore (a) parse
+    /// defensively and skip on a non-UUID id, and (b) pre-check existence and
+    /// skip silently if absent. Returns `Ok(false)` when the link was skipped
+    /// (not an error — the set-memory still exists, it just won't earn a graph
+    /// score), `Ok(true)` when a row was written/refreshed.
+    ///
+    /// Idempotent: `ON CONFLICT(memory_id, entity_id) DO UPDATE` mirrors the
+    /// canonical mention-upsert in `graph/store.rs` so re-running consolidation
+    /// never duplicates or errors.
+    pub fn link_set_memory_to_entity(
+        &self,
+        set_memory_id: &str,
+        entity_node_id: &str,
+        namespace: Option<&str>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        // (a) Parse the entity node id (UUIDv5 string) → raw bytes.
+        let entity_uuid = match uuid::Uuid::parse_str(entity_node_id) {
+            Ok(u) => u,
+            // A non-UUID entity id is a contract violation upstream, not a
+            // reason to abort consolidation — skip and let the caller count it.
+            Err(_) => return Ok(false),
+        };
+        let entity_bytes = entity_uuid.as_bytes().to_vec();
+        let ns = namespace.unwrap_or("default");
+
+        // (b) FK pre-check: the mention table RESTRICTs against graph_entities.
+        // Insert only if the subject entity actually exists there, otherwise a
+        // FK failure would poison the enclosing transaction.
+        let entity_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM graph_entities WHERE id = ?1)",
+            params![entity_bytes],
+            |row| row.get(0),
+        )?;
+        if !entity_exists {
+            return Ok(false);
+        }
+
+        let now = datetime_to_f64(&Utc::now());
+        // (c) Idempotent upsert — same contract as
+        // `GraphStore::link_memory_to_entities` (graph/store.rs §4.2):
+        // confidence is monotone-max, recorded_at latest-wins. We mint the
+        // link at full confidence (1.0): the subject↔set relationship is
+        // synthesized deterministically, not probabilistically resolved.
+        self.conn.execute(
+            "INSERT INTO graph_memory_entity_mentions
+                (memory_id, entity_id, mention_span, confidence, recorded_at, namespace)
+             VALUES (?1, ?2, NULL, 1.0, ?3, ?4)
+             ON CONFLICT(memory_id, entity_id) DO UPDATE SET
+                confidence  = MAX(confidence, excluded.confidence),
+                recorded_at = MAX(recorded_at, excluded.recorded_at)",
+            params![set_memory_id, entity_bytes, now, ns],
+        )?;
+        Ok(true)
+    }
+
+    /// mcr-t4 — provenance-link a composed temporal-chain memory back to each
+    /// Tier-1 source fragment it was rendered from (design §5.2 step 3).
+    ///
+    /// Writes `(chain_node) --derived_from--> (source_memory)` rows into the
+    /// unified `edges` table as `edge_kind='provenance', predicate='derived_from'`
+    /// — the same convention `record_provenance` dual-writes for insight
+    /// synthesis. Direction matches: the chain is *derived from* its sources.
+    ///
+    /// Why this matters (design §2/§5.2a):
+    ///   * **Decay coupling / auditability** — the back-reference lets the chain
+    ///     be re-derived from live fragments each pass (mcr-t5) and lets a reader
+    ///     trace any timeline entry to the raw memory it came from. It is a
+    ///     *back-reference, not a retention lock*: a source decaying simply drops
+    ///     out of the next recomposition (the edge is INSERT-OR-IGNORE and the
+    ///     chain id is deterministic, so a stale edge to a removed source is
+    ///     harmless and is not re-emitted).
+    ///
+    /// Idempotency: deterministic edge id = `uuid_from_hash` over the natural key
+    /// `(temporal_chain | chain_id | source_id | provenance | derived_from)`, so
+    /// re-running the pass is a no-op (`INSERT OR IGNORE` keyed on `id`).
+    ///
+    /// FK safety: `edges.source_id`/`target_id` RESTRICT against `nodes(id)`.
+    /// Both the chain node (just upserted by the caller) and each source memory
+    /// must exist in `nodes`; a source whose node is absent is SKIPPED (counted),
+    /// never allowed to poison the enclosing transaction.
+    ///
+    /// Returns `(linked, skipped)` — edges newly written and sources skipped
+    /// (dangling node / already-present edge counts as not-newly-linked but is
+    /// folded into `linked` only when the row was actually inserted).
+    pub fn link_chain_to_sources(
+        &mut self,
+        chain_memory_id: &str,
+        source_memory_ids: &[String],
+        namespace: Option<&str>,
+    ) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+        let ns = namespace.unwrap_or("default");
+        let now = datetime_to_f64(&Utc::now());
+
+        // FK pre-check the chain node once — if it's absent there is nothing to
+        // link against and every row would skip anyway.
+        let chain_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ?1 AND deleted_at IS NULL)",
+            params![chain_memory_id],
+            |row| row.get(0),
+        )?;
+        if !chain_exists {
+            return Ok((0, source_memory_ids.len()));
+        }
+
+        let mut linked = 0usize;
+        let mut skipped = 0usize;
+
+        let tx = self.conn.transaction()?;
+        for source_id in source_memory_ids {
+            // FK pre-check each source — dangling endpoints are skipped, not
+            // fatal (same self-recovering pattern as the T23 backfill driver).
+            let source_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ?1 AND deleted_at IS NULL)",
+                params![source_id],
+                |row| row.get(0),
+            )?;
+            if !source_exists {
+                skipped += 1;
+                continue;
+            }
+
+            let edge_id = crate::substrate::backfill::uuid_from_hash(&format!(
+                "temporal_chain|{chain_memory_id}|{source_id}|provenance|derived_from"
+            ));
+            let inserted = Self::insert_provenance_edge_row(
+                &tx,
+                &edge_id,
+                chain_memory_id,
+                source_id,
+                "derived_from",
+                "{\"composer\":\"temporal_chain\"}",
+                1.0,
+                ns,
+                now,
+            )?;
+            if inserted {
+                linked += 1;
+            }
+            // An already-present edge (INSERT OR IGNORE no-op on a re-run) is
+            // neither newly-linked nor skipped-for-FK — it is simply idempotent.
+        }
+        tx.commit()?;
+
+        Ok((linked, skipped))
+    }
+
+    /// ISS-245 — persist an event-identity VETO as a `distinct_instance_of`
+    /// structural edge. Called at the two dedup veto sites (add-path and
+    /// reconcile) when similarity PROPOSED a merge but the event signature
+    /// vetoed it: the two memories are distinct instances of a
+    /// similar/recurring event. Retrieval consumers (Hebbian veto, rerank
+    /// demotion) read these edges instead of recomputing signatures on the
+    /// candidate pool (design v2 §3.1).
+    ///
+    /// The relation is SYMMETRIC — stored once with the endpoints
+    /// lexicographically normalized (`min_id` as source) so the
+    /// deterministic id and INSERT OR IGNORE make re-runs idempotent
+    /// regardless of which side was donor/incoming.
+    ///
+    /// `day_gap` is the absolute day difference (`None` when either side is
+    /// undated); readers apply the θ threshold, so re-tuning θ needs no
+    /// re-consolidation. FK-safe: both node ids must exist in `nodes`; a
+    /// missing endpoint is a no-op (returns `Ok(false)`), never poisons the
+    /// caller.
+    ///
+    /// Returns `true` iff a new edge row was written.
+    pub fn insert_distinct_instance_edge(
+        &mut self,
+        mem_a: &str,
+        mem_b: &str,
+        veto_reason: &str,
+        day_gap: Option<i64>,
+        namespace: Option<&str>,
+    ) -> Result<bool, rusqlite::Error> {
+        if mem_a == mem_b {
+            return Ok(false);
+        }
+        let ns = namespace.unwrap_or("default");
+        let now = datetime_to_f64(&Utc::now());
+        // Lexicographic normalization → single canonical row per pair.
+        let (source_id, target_id) = if mem_a <= mem_b {
+            (mem_a, mem_b)
+        } else {
+            (mem_b, mem_a)
+        };
+
+        let tx = self.conn.transaction()?;
+        // FK pre-check both endpoints; skip (no-op) if either node absent.
+        let both_exist: bool = tx.query_row(
+            "SELECT (EXISTS(SELECT 1 FROM nodes WHERE id = ?1 AND deleted_at IS NULL)) \
+             AND (EXISTS(SELECT 1 FROM nodes WHERE id = ?2 AND deleted_at IS NULL))",
+            params![source_id, target_id],
+            |row| row.get(0),
+        )?;
+        if !both_exist {
+            return Ok(false);
+        }
+
+        let day_gap_json = match day_gap {
+            Some(g) => g.to_string(),
+            None => "null".to_string(),
+        };
+        let attributes_json = format!(
+            "{{\"veto_reason\":\"{}\",\"day_gap\":{},\"signal_source\":\"event_identity\"}}",
+            veto_reason, day_gap_json
+        );
+        let edge_id = crate::substrate::backfill::uuid_from_hash(&format!(
+            "separation|{source_id}|{target_id}|structural|distinct_instance_of"
+        ));
+        let inserted = Self::insert_structural_edge_row(
+            &tx,
+            &edge_id,
+            source_id,
+            target_id,
+            "distinct_instance_of",
+            &attributes_json,
+            1.0,
+            ns,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// ISS-245 — batch-load the set of `distinct_instance_of` sibling pairs
+    /// among a set of memory ids, optionally filtered to those dated more
+    /// than `theta_days` apart. Returns order-normalized `(min_id, max_id)`
+    /// pairs. One indexed query; consumers use this instead of recomputing
+    /// signatures. `theta_days = None` returns all sibling edges (Hebbian
+    /// veto wants every distinct-instance pair, not only the time-far ones).
+    pub fn distinct_instance_pairs(
+        &self,
+        ids: &[String],
+        theta_days: Option<i64>,
+    ) -> Result<std::collections::HashSet<(String, String)>, rusqlite::Error> {
+        let mut out = std::collections::HashSet::new();
+        if ids.len() < 2 {
+            return Ok(out);
+        }
+        // Build an IN-list of quoted-safe placeholders.
+        let placeholders = std::iter::repeat("?")
+            .take(ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT source_id, target_id, \
+                    CAST(json_extract(attributes, '$.day_gap') AS INTEGER) AS gap \
+             FROM edges \
+             WHERE edge_kind = 'structural' AND predicate = 'distinct_instance_of' \
+               AND source_id IN ({ph}) AND target_id IN ({ph})",
+            ph = placeholders
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        // Params: ids twice (source IN, target IN).
+        let params: Vec<&dyn rusqlite::ToSql> = ids
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .chain(ids.iter().map(|s| s as &dyn rusqlite::ToSql))
+            .collect();
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            let s: String = row.get(0)?;
+            let t: String = row.get(1)?;
+            let gap: Option<i64> = row.get(2)?;
+            Ok((s, t, gap))
+        })?;
+        for r in rows {
+            let (s, t, gap) = r?;
+            if let Some(theta) = theta_days {
+                // Only time-far pairs; undated (gap NULL) never far.
+                match gap {
+                    Some(g) if g.abs() > theta => {}
+                    _ => continue,
+                }
+            }
+            let key = if s <= t { (s, t) } else { (t, s) };
+            out.insert(key);
+        }
+        Ok(out)
+    }
+
     fn row_to_provenance(row: &rusqlite::Row) -> Result<ProvenanceRecord, rusqlite::Error> {
         let gate_scores_str: Option<String> = row.get(6)?;
         let gate_scores: Option<GateScores> =
@@ -8174,22 +9355,34 @@ impl Storage {
         &self,
         memory_id: &str,
     ) -> Result<Option<Vec<f32>>, rusqlite::Error> {
-        let result: Option<Vec<u8>> = if self.unified_substrate {
-            self.conn
-                .query_row(
-                    "SELECT embedding FROM node_embeddings WHERE node_id = ?1 LIMIT 1",
-                    params![memory_id],
-                    |row| row.get(0),
-                )
-                .optional()?
+        // With an active model set, only that model's vector is comparable
+        // to anything this process embeds; a memory without one has no
+        // usable embedding (None), not "some other model's".
+        let table = if self.unified_substrate {
+            ("node_embeddings", "node_id")
         } else {
-            self.conn
+            ("memory_embeddings", "memory_id")
+        };
+        let result: Option<Vec<u8>> = match &self.active_embedding_model {
+            Some(model) => self
+                .conn
                 .query_row(
-                    "SELECT embedding FROM memory_embeddings WHERE memory_id = ?1 LIMIT 1",
+                    &format!(
+                        "SELECT embedding FROM {} WHERE {} = ?1 AND model = ?2 LIMIT 1",
+                        table.0, table.1
+                    ),
+                    params![memory_id, model],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            None => self
+                .conn
+                .query_row(
+                    &format!("SELECT embedding FROM {} WHERE {} = ?1 LIMIT 1", table.0, table.1),
                     params![memory_id],
                     |row| row.get(0),
                 )
-                .optional()?
+                .optional()?,
         };
         Ok(result.map(|bytes| bytes_to_f32_vec(&bytes)))
     }
@@ -9727,11 +10920,19 @@ impl Storage {
     /// Rust-side classification handles the precise check.
     ///
     /// Excludes soft-deleted and superseded rows.
+    ///
+    /// ISS-234 Class-D: this is a MIGRATION-SOURCE read — it exists to
+    /// scan legacy v1 rows for backfill. Post-T39 (memories dropped)
+    /// there is nothing to scan: returns an empty page instead of
+    /// erroring, which terminates the caller's pagination loop cleanly.
     pub fn list_v1_candidates_page(
         &self,
         after_id: Option<&str>,
         page_size: usize,
     ) -> SqlResult<Vec<(String, String, Option<String>)>> {
+        if !Self::table_exists(&self.conn, "memories")? {
+            return Ok(Vec::new());
+        }
         let sql = match after_id {
             Some(_) => {
                 r#"SELECT id, content, metadata FROM memories
@@ -9864,14 +11065,19 @@ pub fn fetch_memory_record_with_namespace(
 }
 
 /// Fetch all access timestamps for a memory using a borrowed connection.
+///
+/// ISS-252: same rule as [`Storage::get_access_times`] — user accesses only,
+/// bursts coalesced. Falls back to all rows on a db without `source` (a
+/// foreign connection that never ran the migration).
 fn fetch_access_times(conn: &Connection, id: &str) -> Result<Vec<DateTime<Utc>>, rusqlite::Error> {
-    let mut stmt = conn
-        .prepare("SELECT accessed_at FROM access_log WHERE memory_id = ? ORDER BY accessed_at")?;
-    let rows = stmt.query_map(params![id], |row| {
-        let ts: f64 = row.get(0)?;
-        Ok(f64_to_datetime(ts))
-    })?;
-    rows.collect()
+    let filtered = conn.prepare_cached(
+        "SELECT accessed_at FROM access_log WHERE memory_id = ? AND source = 'user' ORDER BY accessed_at");
+    let mut stmt = match filtered {
+        Ok(s) => s,
+        Err(_) => conn.prepare_cached("SELECT accessed_at FROM access_log WHERE memory_id = ? ORDER BY accessed_at")?,
+    };
+    let ts: Vec<f64> = stmt.query_map(params![id], |row| row.get::<_, f64>(0))?.collect::<Result<_, _>>()?;
+    Ok(coalesce_accesses(&ts).into_iter().map(f64_to_datetime).collect())
 }
 
 /// Map a SQL row from `memories` into a `MemoryRecord`.
@@ -10146,6 +11352,398 @@ mod tests {
         assert!((row.0 - 0.5).abs() < f64::EPSILON);
         assert_eq!(row.1, "entity");
         assert_eq!(row.2, r#"{"entity_overlap":0.4}"#);
+    }
+
+    // ── ISS-245 distinct_instance_of edges ────────────────────────
+
+    #[test]
+    fn distinct_instance_edge_writes_and_reads() {
+        let mut storage = test_storage();
+        let now = Utc::now();
+        storage.add(&make_record("a", "Caroline parade", now), "default").unwrap();
+        storage.add(&make_record("b", "Caroline parade", now), "default").unwrap();
+        let wrote = storage
+            .insert_distinct_instance_edge("a", "b", "DistinctTime", Some(30), None)
+            .unwrap();
+        assert!(wrote);
+        let pairs = storage.distinct_instance_pairs(&["a".into(), "b".into()], None).unwrap();
+        assert!(pairs.contains(&("a".to_string(), "b".to_string())));
+    }
+
+    #[test]
+    fn distinct_instance_edge_is_idempotent_and_normalized() {
+        let mut storage = test_storage();
+        let now = Utc::now();
+        storage.add(&make_record("a", "x", now), "default").unwrap();
+        storage.add(&make_record("b", "y", now), "default").unwrap();
+        // Write both directions — normalization + INSERT OR IGNORE → 1 edge.
+        assert!(storage
+            .insert_distinct_instance_edge("a", "b", "DistinctTime", Some(30), None)
+            .unwrap());
+        assert!(!storage
+            .insert_distinct_instance_edge("b", "a", "DistinctTime", Some(30), None)
+            .unwrap());
+        let pairs = storage.distinct_instance_pairs(&["a".into(), "b".into()], None).unwrap();
+        assert_eq!(pairs.len(), 1);
+    }
+
+    #[test]
+    fn distinct_instance_edge_missing_node_is_noop() {
+        let mut storage = test_storage();
+        let now = Utc::now();
+        storage.add(&make_record("a", "x", now), "default").unwrap();
+        // "ghost" node absent → FK-safe no-op, no panic.
+        let wrote = storage
+            .insert_distinct_instance_edge("a", "ghost", "DistinctTime", Some(30), None)
+            .unwrap();
+        assert!(!wrote);
+    }
+
+    #[test]
+    fn distinct_instance_pairs_theta_filter() {
+        let mut storage = test_storage();
+        let now = Utc::now();
+        for id in ["a", "b", "c", "d"] {
+            storage.add(&make_record(id, "x", now), "default").unwrap();
+        }
+        storage.insert_distinct_instance_edge("a", "b", "DistinctTime", Some(30), None).unwrap();
+        storage.insert_distinct_instance_edge("c", "d", "DistinctTime", Some(2), None).unwrap();
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()];
+        // theta=None → both edges.
+        assert_eq!(storage.distinct_instance_pairs(&ids, None).unwrap().len(), 2);
+        // theta=7 → only the 30-day pair (2-day gap filtered out).
+        let far = storage.distinct_instance_pairs(&ids, Some(7)).unwrap();
+        assert_eq!(far.len(), 1);
+        assert!(far.contains(&("a".to_string(), "b".to_string())));
+    }
+
+    #[test]
+    fn distinct_instance_edge_cleaned_by_hard_delete_cascade() {
+        // Regression (ISS-245 probe v3 FK-1811): a distinct_instance_of
+        // edge must not block hard_delete_cascade of an endpoint. Reconcile
+        // merges hard-delete the donor node; the sibling edge's ON DELETE
+        // RESTRICT FK would otherwise fail the whole merge transaction.
+        let mut storage = test_storage();
+        let now = Utc::now();
+        storage.add(&make_record("a", "x", now), "default").unwrap();
+        storage.add(&make_record("b", "y", now), "default").unwrap();
+        storage
+            .insert_distinct_instance_edge("a", "b", "DistinctTime", Some(30), None)
+            .unwrap();
+        // Deleting either endpoint must succeed and remove the edge.
+        storage.hard_delete_cascade("a").unwrap();
+        let pairs = storage
+            .distinct_instance_pairs(&["a".into(), "b".into()], None)
+            .unwrap();
+        assert!(pairs.is_empty(), "sibling edge should be gone after cascade");
+    }
+
+    // ── ISS-243 affect column migration ───────────────────────────
+
+    fn rec_with_valence(id: &str, valence: Option<f64>, arousal: Option<f64>) -> MemoryRecord {
+        let mut m = make_record(id, "affective content", Utc::now());
+        let mut obj = serde_json::Map::new();
+        if let Some(v) = valence {
+            obj.insert("valence".into(), serde_json::json!(v));
+        }
+        if let Some(a) = arousal {
+            obj.insert("arousal".into(), serde_json::json!(a));
+        }
+        if !obj.is_empty() {
+            m.metadata = Some(serde_json::Value::Object(obj));
+        }
+        m
+    }
+
+    fn read_affect(storage: &Storage, id: &str) -> (Option<String>, f64) {
+        storage
+            .conn
+            .query_row(
+                "SELECT agent_affect, arousal FROM nodes WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, f64>(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn iss243_write_path_populates_affect_columns() {
+        let mut storage = test_storage();
+        storage.add(&rec_with_valence("a", Some(0.7), Some(0.4)), "default").unwrap();
+        let (affect, arousal) = read_affect(&storage, "a");
+        assert_eq!(affect.as_deref(), Some("{\"valence\":0.7}"));
+        assert!((arousal - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn iss243_write_path_no_affect_is_null_and_zero() {
+        let mut storage = test_storage();
+        storage.add(&rec_with_valence("a", None, None), "default").unwrap();
+        let (affect, arousal) = read_affect(&storage, "a");
+        assert_eq!(affect, None, "no valence → NULL agent_affect");
+        assert_eq!(arousal, 0.0, "no arousal → column default 0.0");
+    }
+
+    #[test]
+    fn iss243_backfill_is_idempotent() {
+        let mut storage = test_storage();
+        // Simulate a pre-ISS-243 row: attributes carry valence but the
+        // columns were left unset. Insert directly bypassing the affect path.
+        let now = now_f64();
+        storage
+            .conn
+            .execute(
+                "INSERT INTO nodes (id, node_kind, namespace, content, attributes, \
+                 created_at, updated_at) \
+                 VALUES ('old', 'memory', 'default', 'c', '{\"valence\":-0.5,\"arousal\":0.3}', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        let (a1, r1) = storage.backfill_affect_columns().unwrap();
+        assert_eq!((a1, r1), (1, 1), "first backfill fills both columns");
+        let (affect, arousal) = read_affect(&storage, "old");
+        assert_eq!(affect.as_deref(), Some("{\"valence\":-0.5}"));
+        assert!((arousal - 0.3).abs() < 1e-9);
+        // Second run is a no-op (idempotent).
+        let (a2, r2) = storage.backfill_affect_columns().unwrap();
+        assert_eq!((a2, r2), (0, 0), "second backfill matches nothing");
+    }
+
+    #[test]
+    fn iss243_backfill_does_not_overwrite_live_written_affect() {
+        let mut storage = test_storage();
+        // Live path already wrote agent_affect for this row.
+        storage.add(&rec_with_valence("live", Some(0.9), None), "default").unwrap();
+        // Attributes ALSO carry a different (stale) valence — backfill must
+        // NOT clobber the live-written column.
+        storage
+            .conn
+            .execute(
+                "UPDATE nodes SET attributes = '{\"valence\":0.1}' WHERE id = 'live'",
+                [],
+            )
+            .unwrap();
+        let (filled, _) = storage.backfill_affect_columns().unwrap();
+        assert_eq!(filled, 0, "agent_affect already set → backfill skips it");
+        let (affect, _) = read_affect(&storage, "live");
+        assert_eq!(affect.as_deref(), Some("{\"valence\":0.9}"), "live value preserved");
+    }
+
+    #[test]
+    fn iss243_fingerprint_rebuilt_from_columns() {
+        let mut storage = test_storage();
+        storage.add(&rec_with_valence("f", Some(0.7), Some(0.4)), "default").unwrap();
+        let map = storage.affect_fingerprint_for(&["f".to_string()]).unwrap();
+        let fp = map.get("f").expect("fingerprint present");
+        assert!((fp.0[0] - 0.7).abs() < 1e-6, "dim0 = valence");
+        assert!((fp.0[1] - 0.4).abs() < 1e-6, "dim1 = arousal");
+        for d in 2..8 {
+            assert_eq!(fp.0[d], 0.0, "dims 2..8 zero-padded");
+        }
+    }
+
+    #[test]
+    fn iss185_set_contradicted_by_drives_reliability() {
+        // set_contradicted_by round-trips into MemoryRecord.contradicted_by
+        // and lowers content_reliability (the reliability channel's input).
+        let mut storage = test_storage();
+        storage.add(&make_record("m", "a fact", Utc::now()), "default").unwrap();
+        let before = storage.get("m").unwrap().unwrap();
+        let r_before = crate::confidence::content_reliability(&before);
+        storage.set_contradicted_by("m", "other").unwrap();
+        let after = storage.get("m").unwrap().unwrap();
+        assert_eq!(after.contradicted_by.as_deref(), Some("other"));
+        let r_after = crate::confidence::content_reliability(&after);
+        assert!(r_after < r_before, "contradiction must lower reliability");
+    }
+
+    #[test]
+    fn iss185_set_confidence_updates_column() {
+        let mut storage = test_storage();
+        storage.add(&make_record("m", "x", Utc::now()), "default").unwrap();
+        assert_eq!(storage.set_confidence("m", 0.2).unwrap(), 1);
+        let c: f64 = storage
+            .conn
+            .query_row("SELECT confidence FROM nodes WHERE id='m'", [], |r| r.get(0))
+            .unwrap();
+        assert!((c - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn iss243_fingerprint_absent_when_no_affect() {
+        let mut storage = test_storage();
+        // No valence → no agent_affect column → no fingerprint entry.
+        storage.add(&rec_with_valence("n", None, None), "default").unwrap();
+        let map = storage.affect_fingerprint_for(&["n".to_string()]).unwrap();
+        assert!(map.get("n").is_none(), "no affect → no fingerprint (plan scores 0.0)");
+    }
+
+    #[test]
+    fn iss243_fingerprint_neutral_zero_valence_zero_arousal_absent() {
+        let mut storage = test_storage();
+        // Explicit valence 0.0 + arousal 0.0 = neutral no-signal → skipped
+        // (zero vector has undefined cosine).
+        storage.add(&rec_with_valence("z", Some(0.0), Some(0.0)), "default").unwrap();
+        let map = storage.affect_fingerprint_for(&["z".to_string()]).unwrap();
+        assert!(map.get("z").is_none(), "neutral zero row → no fingerprint");
+        // But a nonzero valence with zero arousal IS kept.
+        storage.add(&rec_with_valence("v", Some(-0.6), Some(0.0)), "default").unwrap();
+        let map2 = storage.affect_fingerprint_for(&["v".to_string()]).unwrap();
+        let fp = map2.get("v").expect("nonzero valence kept");
+        assert!((fp.0[0] - (-0.6)).abs() < 1e-6);
+    }
+
+    // ── ISS-246 node-delete referrer integrity ────────────────────
+
+    /// Seed a graph_edges row with memory_id → node, and an edges row with
+    /// source_memory_id → node. Returns after both provenance referrers
+    /// exist, so a subsequent node delete would FK-fail without the fix.
+    fn seed_provenance_referrers(storage: &Storage, mem_node: &str) {
+        // Need a subject entity for graph_edges FK (subject_id → graph_entities).
+        // Minimal: insert an entity node + a graph_entities row.
+        let now = now_f64();
+        // graph_entities may or may not exist depending on schema init; guard.
+        storage.conn.execute(
+            "INSERT OR IGNORE INTO graph_entities \
+             (id, canonical_name, kind, first_seen, last_seen, created_at, updated_at, namespace) \
+             VALUES (X'AA', 'ent', 'Person', ?1, ?1, ?1, ?1, 'default')",
+            params![now],
+        ).expect("seed graph_entities");
+        // graph_edges row anchored to the memory node via memory_id.
+        storage.conn.execute(
+            "INSERT INTO graph_edges \
+             (id, subject_id, predicate_kind, predicate_label, object_kind, object_literal, \
+              summary, recorded_at, memory_id, resolution_method, created_at, namespace) \
+             VALUES (X'BB', X'AA', 'canonical', 'likes', 'literal', '\"x\"', '', ?1, ?2, 'direct', ?1, 'default')",
+            params![now, mem_node],
+        ).expect("seed graph_edges");
+        // A structural edge whose ENDPOINTS are the entity node, but whose
+        // source_memory_id → mem_node (the provenance referrer under test).
+        // Using the entity for source_id/target_id keeps the FK-blocking
+        // referrer purely on source_memory_id (what ISS-246 fixes), not on
+        // source_id/target_id (which hard_delete_cascade handles separately).
+        let _ = storage.conn.execute(
+            "INSERT OR IGNORE INTO nodes (id, node_kind, content, created_at, updated_at, namespace) \
+             VALUES ('ent-node', 'entity', 'ent', ?1, ?1, 'default')",
+            params![now],
+        );
+        let _ = storage.conn.execute(
+            "INSERT INTO edges (id, source_id, target_id, edge_kind, predicate_kind, predicate, \
+              source_memory_id, recorded_at, created_at, updated_at, namespace) \
+             VALUES ('prov-e1', 'ent-node', 'ent-node', 'structural', 'canonical', 'related_to', ?1, ?2, ?2, ?2, 'default')",
+            params![mem_node, now],
+        );
+    }
+
+    #[test]
+    fn hard_delete_cascade_survives_provenance_referrers() {
+        // ISS-246 core regression: a node carrying graph_edges.memory_id +
+        // edges.source_memory_id must be hard-deletable (forget → detach).
+        let mut storage = test_storage();
+        let now = Utc::now();
+        storage.add(&make_record("m1", "content", now), "default").unwrap();
+        seed_provenance_referrers(&storage, "m1");
+        // Without the fix this FK-fails; with it, detach then delete.
+        storage.hard_delete_cascade("m1").unwrap();
+        // Node gone; graph_edges row survives with NULL memory_id (fact kept).
+        let ge_null: i64 = storage
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM graph_edges WHERE memory_id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ge_null, 1, "graph_edges fact survives with detached provenance");
+    }
+
+    #[test]
+    fn hard_delete_cascade_removes_hebbian_links() {
+        // ISS-241 AC-1 regression: hard_delete_cascade must remove
+        // hebbian_links touching the deleted node (so they don't orphan).
+        let mut storage = test_storage();
+        let now = Utc::now();
+        storage.add(&make_record("h1", "a", now), "default").unwrap();
+        storage.add(&make_record("h2", "b", now), "default").unwrap();
+        // Form a link via two co-activations (threshold=1).
+        storage.record_coactivation("h1", "h2", 1).unwrap();
+        storage.record_coactivation("h1", "h2", 1).unwrap();
+        let before: i64 = storage
+            .conn
+            .query_row("SELECT COUNT(*) FROM hebbian_links WHERE source_id='h1' OR target_id='h1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(before >= 1, "link should exist before delete");
+        storage.hard_delete_cascade("h1").unwrap();
+        let after: i64 = storage
+            .conn
+            .query_row("SELECT COUNT(*) FROM hebbian_links WHERE source_id='h1' OR target_id='h1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, 0, "hebbian links touching deleted node must be gone");
+    }
+
+    #[test]
+    fn storage_delete_survives_provenance_referrers() {
+        // ISS-246: the OTHER delete path (delete_inner via Storage::delete)
+        // had the same latent hole (ISS-126 comment was wrong). Detach too.
+        let mut storage = test_storage();
+        let now = Utc::now();
+        storage.add(&make_record("m1", "content", now), "default").unwrap();
+        seed_provenance_referrers(&storage, "m1");
+        storage.delete("m1").unwrap();
+        let exists: i64 = storage
+            .conn
+            .query_row("SELECT COUNT(*) FROM nodes WHERE id='m1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(exists, 0, "node deleted");
+    }
+
+    #[test]
+    fn repoint_node_referrers_moves_provenance_to_keep() {
+        // ISS-246 merge semantics: donor provenance repoints to keep.
+        let mut storage = test_storage();
+        let now = Utc::now();
+        storage.add(&make_record("donor", "c", now), "default").unwrap();
+        storage.add(&make_record("keep", "c", now), "default").unwrap();
+        seed_provenance_referrers(&storage, "donor");
+        storage.repoint_node_referrers("donor", "keep").unwrap();
+        let ge_keep: i64 = storage
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM graph_edges WHERE memory_id='keep'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ge_keep, 1, "graph_edges provenance repointed to keep");
+        let e_keep: i64 = storage
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM edges WHERE source_memory_id='keep'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(e_keep, 1, "edges source_memory_id repointed to keep");
+        // Donor now referrer-free → deletable.
+        storage.hard_delete_cascade("donor").unwrap();
+        // Idempotent second repoint matches nothing, no error.
+        storage.repoint_node_referrers("donor", "keep").unwrap();
+    }
+
+    #[test]
+    fn distinct_instance_pairs_undated_never_far() {
+        let mut storage = test_storage();
+        let now = Utc::now();
+        storage.add(&make_record("a", "x", now), "default").unwrap();
+        storage.add(&make_record("b", "y", now), "default").unwrap();
+        // Undated edge (day_gap None).
+        storage
+            .insert_distinct_instance_edge("a", "b", "DistinctObject", None, None)
+            .unwrap();
+        let ids = vec!["a".to_string(), "b".to_string()];
+        // theta=None (Hebbian) → returned; theta=7 (rerank) → filtered.
+        assert_eq!(storage.distinct_instance_pairs(&ids, None).unwrap().len(), 1);
+        assert_eq!(storage.distinct_instance_pairs(&ids, Some(7)).unwrap().len(), 0);
     }
 
     #[test]
@@ -12102,6 +13700,30 @@ mod tests {
         assert_ne!(legacy_blob, legacy_blob2, "sanity: blob actually changed");
     }
 
+    /// Two models stored for one memory (a model switch in progress): the
+    /// model-agnostic read must return the ACTIVE model's vector on both
+    /// read paths. Unscoped, it returned whichever row sorted first — a
+    /// 768-d vector compared against 1024-d queries gives cosine 0.
+    #[test]
+    fn get_embedding_for_memory_is_scoped_to_active_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut legacy, mut unified) = t29_3_open_pair(dir.path());
+        let old = vec![0.1f32; 4];
+        let new = vec![0.9f32; 6];
+        t29_3_seed_embedding(&mut legacy, "m1", "default", "ollama/nomic-embed-text", &old);
+        legacy.store_embedding("m1", &new, "ollama/bge-m3", new.len()).unwrap();
+
+        for s in [&mut legacy, &mut unified] {
+            s.set_active_embedding_model(Some("bge-m3"));
+            assert_eq!(s.get_embedding_for_memory("m1").unwrap(), Some(new.clone()));
+            s.set_active_embedding_model(Some("ollama/nomic-embed-text"));
+            assert_eq!(s.get_embedding_for_memory("m1").unwrap(), Some(old.clone()));
+            // A memory not yet embedded by the active model has no usable vector.
+            s.set_active_embedding_model(Some("ollama/other"));
+            assert_eq!(s.get_embedding_for_memory("m1").unwrap(), None);
+        }
+    }
+
     #[test]
     fn t29_3_get_embedding_unified_matches_legacy() {
         let dir = tempfile::tempdir().unwrap();
@@ -13208,7 +14830,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(scratch, 0, "scratch table must be renamed away, not left behind");
+        assert_eq!(
+            scratch, 0,
+            "scratch table must be renamed away, not left behind"
+        );
     }
 
     /// Re-running the migrations on an already-re-pointed schema is a no-op
@@ -13563,5 +15188,758 @@ mod tests {
             last_seen.unwrap() > 0.0,
             "last_seen should be a real timestamp, not 0"
         );
+    }
+
+    // ----- ISS-201 lever-(b) FIX A: link_set_memory_to_entity -----
+
+    /// Insert a minimal `graph_entities` row keyed by `uuid` so the mention FK
+    /// (`entity_id REFERENCES graph_entities(id)`) is satisfiable. Returns the
+    /// UUID string form (the entity *node* id callers pass to the helper).
+    fn seed_graph_entity(s: &Storage, uuid: uuid::Uuid, name: &str) {
+        let now = datetime_to_f64(&Utc::now());
+        s.conn
+            .execute(
+                "INSERT INTO graph_entities \
+                 (id, canonical_name, kind, first_seen, last_seen, created_at, updated_at) \
+                 VALUES (?1, ?2, 'person', ?3, ?3, ?3, ?3)",
+                params![uuid.as_bytes().to_vec(), name, now],
+            )
+            .expect("seed graph_entities");
+    }
+
+    /// Insert a minimal `nodes` memory row so the mention FK
+    /// (`memory_id REFERENCES nodes(id)`) is satisfiable.
+    fn seed_memory_node(s: &Storage, id: &str) {
+        let now = datetime_to_f64(&Utc::now());
+        s.conn
+            .execute(
+                "INSERT INTO nodes (id, node_kind, namespace, content, created_at, updated_at, fts_rowid) \
+                 VALUES (?1, 'memory', 'default', 'set memory', ?2, ?2, \
+                 (SELECT next_value FROM fts_rowid_counter WHERE singleton=0))",
+                params![id, now],
+            )
+            .expect("seed memory node");
+    }
+
+    #[test]
+    fn fixa_links_set_memory_when_entity_exists() {
+        let s = test_storage();
+        let ent = uuid::Uuid::new_v4();
+        seed_graph_entity(&s, ent, "Melanie");
+        seed_memory_node(&s, "eset-1");
+
+        let linked = s
+            .link_set_memory_to_entity("eset-1", &ent.to_string(), Some("default"))
+            .expect("link ok");
+        assert!(linked, "should link when entity exists");
+
+        // The factual plan's `memories_mentioning_entity` keys on the raw UUID
+        // bytes — assert the row landed with exactly that key + full confidence.
+        let (mem, conf): (String, f64) = s
+            .conn
+            .query_row(
+                "SELECT memory_id, confidence FROM graph_memory_entity_mentions \
+                 WHERE entity_id = ?1 AND namespace = 'default'",
+                params![ent.as_bytes().to_vec()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("mention row exists");
+        assert_eq!(mem, "eset-1");
+        assert_eq!(conf, 1.0);
+    }
+
+    #[test]
+    fn fixa_skips_when_entity_missing_fk_guard() {
+        let s = test_storage();
+        // Entity NOT seeded into graph_entities — FK would fail a raw insert.
+        let ent = uuid::Uuid::new_v4();
+        seed_memory_node(&s, "eset-2");
+
+        let linked = s
+            .link_set_memory_to_entity("eset-2", &ent.to_string(), Some("default"))
+            .expect("must not error — skip, not abort");
+        assert!(!linked, "should skip (FK guard) when entity absent");
+
+        let count: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM graph_memory_entity_mentions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "no row written when entity absent");
+    }
+
+    #[test]
+    fn fixa_skips_on_non_uuid_entity_id() {
+        let s = test_storage();
+        seed_memory_node(&s, "eset-3");
+        let linked = s
+            .link_set_memory_to_entity("eset-3", "not-a-uuid", Some("default"))
+            .expect("non-UUID id is a skip, not an error");
+        assert!(!linked);
+    }
+
+    #[test]
+    fn fixa_link_is_idempotent() {
+        let s = test_storage();
+        let ent = uuid::Uuid::new_v4();
+        seed_graph_entity(&s, ent, "Caroline");
+        seed_memory_node(&s, "eset-4");
+
+        for _ in 0..3 {
+            let linked = s
+                .link_set_memory_to_entity("eset-4", &ent.to_string(), Some("default"))
+                .expect("link ok");
+            assert!(linked);
+        }
+        let count: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM graph_memory_entity_mentions WHERE memory_id = 'eset-4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "re-linking must not duplicate (ON CONFLICT upsert)"
+        );
+    }
+
+    // --- ISS-201 lever-(b) FIX C — subject purity gate --------------------
+
+    /// Seed an entity node with an explicit `entity_type`, plus `n_objects`
+    /// distinct outgoing structural edges to literal targets, so it qualifies
+    /// the degree/objects gate of `gather_entity_set_candidates`.
+    fn fixc_seed_entity_with_objects(s: &Storage, name: &str, entity_type: &str, n_objects: usize) {
+        let now = datetime_to_f64(&Utc::now());
+        let attrs = format!(r#"{{"entity_type":"{entity_type}"}}"#);
+        let tx = s.conn.unchecked_transaction().expect("tx");
+        Storage::insert_entity_node_row(&tx, name, name, &attrs, "default", now, now)
+            .expect("entity node");
+        for i in 0..n_objects {
+            let edge_id = format!("edge-{name}-{i}");
+            // target_literal-only edge (no target node) — mirrors the LoCoMo
+            // flat object bag the gather query reads.
+            tx.execute(
+                r#"
+                INSERT INTO edges (
+                    id, source_id, target_id, target_literal,
+                    edge_kind, predicate_kind, predicate,
+                    summary, attributes, confidence,
+                    recorded_at, resolution_method,
+                    namespace, created_at, updated_at
+                ) VALUES (
+                    ?, ?, NULL, ?,
+                    'structural', 'canonical', 'related_to',
+                    '', '{}', 1.0,
+                    ?, 'direct',
+                    'default', ?, ?
+                )
+                "#,
+                params![edge_id, name, format!("\"obj{i}\""), now, now, now],
+            )
+            .expect("structural edge");
+        }
+        tx.commit().expect("commit");
+    }
+
+    #[test]
+    fn fixc_gather_keeps_person_and_org_drops_concept_and_unknown() {
+        let s = test_storage();
+        // Genuine answerable subjects.
+        fixc_seed_entity_with_objects(&s, "Melanie", "person", 3);
+        fixc_seed_entity_with_objects(&s, "LGBTQ support group", "organization", 2);
+        // Phrase/abstract noise subjects — must be excluded by the purity gate.
+        fixc_seed_entity_with_objects(&s, "art", "concept", 4);
+        fixc_seed_entity_with_objects(&s, "running", "event", 3);
+
+        let cands = s
+            .gather_entity_set_candidates(Some("default"), 2, 2, 16)
+            .expect("gather ok");
+
+        let names: std::collections::HashSet<&str> =
+            cands.iter().map(|c| c.entity_name.as_str()).collect();
+        assert!(names.contains("Melanie"), "person subject must survive");
+        assert!(
+            names.contains("LGBTQ support group"),
+            "organization subject must survive"
+        );
+        assert!(
+            !names.contains("art"),
+            "concept subject must be filtered out"
+        );
+        assert!(
+            !names.contains("running"),
+            "event subject must be filtered out"
+        );
+        assert_eq!(cands.len(), 2, "only the 2 genuine subjects remain");
+    }
+
+    /// `_legacy_kind` as the nested `{"other":"unknown"}` object must NOT pass
+    /// the purity gate — `json_extract` yields a JSON blob, not the literal
+    /// `person`/`organization`, so the COALESCE/IN guard correctly excludes it.
+    #[test]
+    fn fixc_gather_excludes_legacy_unknown_object_kind() {
+        let s = test_storage();
+        let now = datetime_to_f64(&Utc::now());
+        let tx = s.conn.unchecked_transaction().expect("tx");
+        Storage::insert_entity_node_row(
+            &tx,
+            "painting",
+            "painting",
+            r#"{"_legacy_kind":{"other":"unknown"}}"#,
+            "default",
+            now,
+            now,
+        )
+        .expect("entity node");
+        for i in 0..3 {
+            tx.execute(
+                r#"
+                INSERT INTO edges (
+                    id, source_id, target_id, target_literal,
+                    edge_kind, predicate_kind, predicate,
+                    summary, attributes, confidence,
+                    recorded_at, resolution_method,
+                    namespace, created_at, updated_at
+                ) VALUES (
+                    ?, 'painting', NULL, ?,
+                    'structural', 'canonical', 'related_to',
+                    '', '{}', 1.0,
+                    ?, 'direct', 'default', ?, ?
+                )
+                "#,
+                params![
+                    format!("edge-paint-{i}"),
+                    format!("\"c{i}\""),
+                    now,
+                    now,
+                    now
+                ],
+            )
+            .expect("edge");
+        }
+        tx.commit().expect("commit");
+
+        let cands = s
+            .gather_entity_set_candidates(Some("default"), 2, 2, 16)
+            .expect("gather ok");
+        assert!(
+            cands.is_empty(),
+            "unclassified (unknown-object kind) subject must not yield a candidate"
+        );
+    }
+
+    /// Legacy entities that carry their type only in the string `_legacy_kind`
+    /// field (no v2 `entity_type`) must still pass when that string is
+    /// `person`/`organization` — the COALESCE fallback covers them.
+    #[test]
+    fn fixc_gather_uses_legacy_kind_fallback_for_person() {
+        let s = test_storage();
+        let now = datetime_to_f64(&Utc::now());
+        let tx = s.conn.unchecked_transaction().expect("tx");
+        Storage::insert_entity_node_row(
+            &tx,
+            "Caroline",
+            "Caroline",
+            r#"{"_legacy_kind":"person","kind_source":"DictionaryMatch"}"#,
+            "default",
+            now,
+            now,
+        )
+        .expect("entity node");
+        for i in 0..2 {
+            tx.execute(
+                r#"
+                INSERT INTO edges (
+                    id, source_id, target_id, target_literal,
+                    edge_kind, predicate_kind, predicate,
+                    summary, attributes, confidence,
+                    recorded_at, resolution_method,
+                    namespace, created_at, updated_at
+                ) VALUES (
+                    ?, 'Caroline', NULL, ?,
+                    'structural', 'canonical', 'related_to',
+                    '', '{}', 1.0,
+                    ?, 'direct', 'default', ?, ?
+                )
+                "#,
+                params![format!("edge-car-{i}"), format!("\"r{i}\""), now, now, now],
+            )
+            .expect("edge");
+        }
+        tx.commit().expect("commit");
+
+        let cands = s
+            .gather_entity_set_candidates(Some("default"), 2, 2, 16)
+            .expect("gather ok");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].entity_name, "Caroline");
+    }
+
+    // ---- memory-consolidation-reasoning §5.3: gather_temporal_chain_candidates ----
+
+    /// Seed one `occurred_on` literal edge: `subject --occurred_on--> "<date>"`
+    /// with provenance memory `mem_id` carrying `event_text`. Mirrors what
+    /// ISS-204 `stage_edge_extract` emits at ingest.
+    fn seed_occurred_on(
+        tx: &rusqlite::Transaction<'_>,
+        edge_id: &str,
+        subject: &str,
+        date: &str,
+        mem_id: &str,
+        event_text: &str,
+        now: f64,
+    ) {
+        // Provenance memory node (the event description lives here, not on the edge).
+        tx.execute(
+            "INSERT INTO nodes (id, node_kind, namespace, content, created_at, updated_at) \
+             VALUES (?, 'memory', 'default', ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            params![mem_id, event_text, now, now],
+        )
+        .expect("memory node");
+        // occurred_on edge: literal date object, subject-anchored, provenance-stamped.
+        tx.execute(
+            r#"
+            INSERT INTO edges (
+                id, source_id, target_id, target_literal,
+                edge_kind, predicate_kind, predicate,
+                summary, attributes, confidence,
+                recorded_at, resolution_method, source_memory_id,
+                namespace, created_at, updated_at
+            ) VALUES (
+                ?, ?, NULL, ?,
+                'structural', 'canonical', 'occurred_on',
+                '', '{}', 1.0,
+                ?, 'direct', ?,
+                'default', ?, ?
+            )
+            "#,
+            params![
+                edge_id,
+                subject,
+                format!("\"{date}\""), // target_literal is JSON
+                now,
+                mem_id,
+                now,
+                now
+            ],
+        )
+        .expect("occurred_on edge");
+    }
+
+    /// A person subject with ≥2 dated events yields one chain candidate, with
+    /// events sorted ascending by date (chronological) regardless of insert
+    /// order. Verifies GOAL-2.1 (admit ≥2) + GOAL-2.2 (projection + order).
+    #[test]
+    fn tchain_gathers_ordered_chain_for_person() {
+        let s = test_storage();
+        let now = datetime_to_f64(&Utc::now());
+        let tx = s.conn.unchecked_transaction().expect("tx");
+        Storage::insert_entity_node_row(
+            &tx,
+            "Melanie",
+            "Melanie",
+            r#"{"entity_type":"person"}"#,
+            "default",
+            now,
+            now,
+        )
+        .expect("entity node");
+        // Insert OUT of chronological order to prove the query sorts.
+        seed_occurred_on(
+            &tx,
+            "e1",
+            "Melanie",
+            "2023-07-05",
+            "m1",
+            "took kids to museum",
+            now,
+        );
+        seed_occurred_on(
+            &tx,
+            "e2",
+            "Melanie",
+            "2023-03-12",
+            "m2",
+            "started pottery class",
+            now,
+        );
+        seed_occurred_on(
+            &tx,
+            "e3",
+            "Melanie",
+            "2023-09-30",
+            "m3",
+            "ran a marathon",
+            now,
+        );
+        tx.commit().expect("commit");
+
+        let cands = s
+            .gather_temporal_chain_candidates(Some("default"), 2, 16)
+            .expect("gather ok");
+        assert_eq!(cands.len(), 1, "one person chain expected");
+        let c = &cands[0];
+        assert_eq!(c.subject_name, "Melanie");
+        let dates: Vec<&str> = c.events.iter().map(|e| e.occurred_at.as_str()).collect();
+        assert_eq!(
+            dates,
+            vec!["2023-03-12", "2023-07-05", "2023-09-30"],
+            "events must be chronologically ordered"
+        );
+        assert_eq!(c.events[0].event_text, "started pottery class");
+        assert_eq!(c.events[0].source_memory_id.as_deref(), Some("m2"));
+    }
+
+    /// A subject with only ONE dated event yields no chain (a 1-event "chain"
+    /// has no compose value). GOAL-2.1 ≥2 floor.
+    #[test]
+    fn tchain_single_event_yields_no_chain() {
+        let s = test_storage();
+        let now = datetime_to_f64(&Utc::now());
+        let tx = s.conn.unchecked_transaction().expect("tx");
+        Storage::insert_entity_node_row(
+            &tx,
+            "Andrew",
+            "Andrew",
+            r#"{"entity_type":"person"}"#,
+            "default",
+            now,
+            now,
+        )
+        .expect("entity node");
+        seed_occurred_on(
+            &tx,
+            "e1",
+            "Andrew",
+            "2023-05-01",
+            "m1",
+            "adopted a dog",
+            now,
+        );
+        tx.commit().expect("commit");
+
+        let cands = s
+            .gather_temporal_chain_candidates(Some("default"), 2, 16)
+            .expect("gather ok");
+        assert!(
+            cands.is_empty(),
+            "single-event subject must not yield a chain"
+        );
+    }
+
+    /// A concept/phrase subject (not person/org) with ≥2 dated events is
+    /// excluded by the subject purity gate — even though it has enough events.
+    /// Mirrors entity-set FIX C. GOAL-2.1 subject gate.
+    #[test]
+    fn tchain_excludes_concept_subject() {
+        let s = test_storage();
+        let now = datetime_to_f64(&Utc::now());
+        let tx = s.conn.unchecked_transaction().expect("tx");
+        Storage::insert_entity_node_row(
+            &tx,
+            "pottery",
+            "pottery",
+            r#"{"entity_type":"concept"}"#,
+            "default",
+            now,
+            now,
+        )
+        .expect("entity node");
+        seed_occurred_on(&tx, "e1", "pottery", "2023-03-12", "m1", "class began", now);
+        seed_occurred_on(
+            &tx,
+            "e2",
+            "pottery",
+            "2023-06-01",
+            "m2",
+            "showcase held",
+            now,
+        );
+        tx.commit().expect("commit");
+
+        let cands = s
+            .gather_temporal_chain_candidates(Some("default"), 2, 16)
+            .expect("gather ok");
+        assert!(
+            cands.is_empty(),
+            "concept subject must not yield a temporal chain"
+        );
+    }
+
+    /// An `occurred_on` edge whose provenance memory is missing (NULL
+    /// source_memory_id, or memory node absent) contributes no event — there
+    /// is no event text to render. If that drops the subject below 2, no chain.
+    #[test]
+    fn tchain_skips_events_without_provenance_memory() {
+        let s = test_storage();
+        let now = datetime_to_f64(&Utc::now());
+        let tx = s.conn.unchecked_transaction().expect("tx");
+        Storage::insert_entity_node_row(
+            &tx,
+            "Caroline",
+            "Caroline",
+            r#"{"entity_type":"person"}"#,
+            "default",
+            now,
+            now,
+        )
+        .expect("entity node");
+        // One good event with provenance.
+        seed_occurred_on(
+            &tx,
+            "e1",
+            "Caroline",
+            "2023-05-07",
+            "m1",
+            "joined support group",
+            now,
+        );
+        // One edge whose source_memory_id points at a NON-existent memory node:
+        // the INNER JOIN drops it, so only 1 event survives → no chain.
+        tx.execute(
+            r#"
+            INSERT INTO edges (
+                id, source_id, target_id, target_literal,
+                edge_kind, predicate_kind, predicate,
+                summary, attributes, confidence,
+                recorded_at, resolution_method, source_memory_id,
+                namespace, created_at, updated_at
+            ) VALUES (
+                'e2', 'Caroline', NULL, '"2023-08-11"',
+                'structural', 'canonical', 'occurred_on',
+                '', '{}', 1.0,
+                ?, 'direct', NULL,
+                'default', ?, ?
+            )
+            "#,
+            params![now, now, now],
+        )
+        .expect("orphan edge");
+        tx.commit().expect("commit");
+
+        let cands = s
+            .gather_temporal_chain_candidates(Some("default"), 2, 16)
+            .expect("gather ok");
+        assert!(
+            cands.is_empty(),
+            "subject with only 1 provenance-backed event must not yield a chain"
+        );
+    }
+
+    /// mcr-t4 — `link_chain_to_sources` writes one `derived_from` provenance
+    /// edge per (existing) source fragment, skips dangling sources, and is
+    /// idempotent on a re-run (deterministic edge id + INSERT OR IGNORE).
+    #[test]
+    fn tchain_links_provenance_to_existing_sources_and_skips_dangling() {
+        let mut s = test_storage();
+        let now = datetime_to_f64(&Utc::now());
+        {
+            let tx = s.conn.unchecked_transaction().expect("tx");
+            // The composed chain node.
+            tx.execute(
+                "INSERT INTO nodes (id, node_kind, namespace, content, created_at, updated_at) \
+                 VALUES ('tchain-x', 'memory', 'default', 'Mel timeline', ?, ?)",
+                params![now, now],
+            )
+            .expect("chain node");
+            // Two real source memory nodes + one we deliberately do NOT insert.
+            for m in ["m1", "m2"] {
+                tx.execute(
+                    "INSERT INTO nodes (id, node_kind, namespace, content, created_at, updated_at) \
+                     VALUES (?, 'memory', 'default', 'src', ?, ?)",
+                    params![m, now, now],
+                )
+                .expect("source node");
+            }
+            tx.commit().expect("commit");
+        }
+
+        // m3 is dangling (no node) → must be skipped, never poison the tx.
+        let sources = vec!["m1".to_string(), "m2".to_string(), "m3".to_string()];
+        let (linked, skipped) = s
+            .link_chain_to_sources("tchain-x", &sources, Some("default"))
+            .expect("link ok");
+        assert_eq!(linked, 2, "two existing sources linked");
+        assert_eq!(skipped, 1, "one dangling source skipped");
+
+        // Verify the edges are the right shape.
+        let edge_count: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM edges WHERE source_id = 'tchain-x' \
+                 AND edge_kind = 'provenance' AND predicate = 'derived_from'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(edge_count, 2, "exactly two derived_from edges");
+
+        // Idempotent re-run: same deterministic ids → INSERT OR IGNORE no-ops.
+        let (linked2, skipped2) = s
+            .link_chain_to_sources("tchain-x", &sources, Some("default"))
+            .expect("re-link ok");
+        assert_eq!(linked2, 0, "re-run writes no new edges");
+        assert_eq!(skipped2, 1, "dangling still skipped on re-run");
+        let edge_count2: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM edges WHERE source_id = 'tchain-x' \
+                 AND edge_kind = 'provenance' AND predicate = 'derived_from'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count2");
+        assert_eq!(edge_count2, 2, "edge set unchanged after idempotent re-run");
+    }
+
+    /// mcr-t4 — an absent chain node short-circuits: every source is reported
+    /// skipped, no edge written (FK pre-check on the chain endpoint).
+    #[test]
+    fn tchain_link_absent_chain_node_skips_all() {
+        let mut s = test_storage();
+        let sources = vec!["m1".to_string(), "m2".to_string()];
+        let (linked, skipped) = s
+            .link_chain_to_sources("tchain-missing", &sources, Some("default"))
+            .expect("link ok");
+        assert_eq!(linked, 0);
+        assert_eq!(skipped, 2, "all sources skipped when chain node is absent");
+    }
+
+    /// mcr-t5 — `list_temporal_chain_node_ids` returns only live `tchain-%`
+    /// memory nodes paired with their composed-for subject entity id, skipping
+    /// rows without an `entity_id` attribute and soft-deleted rows.
+    #[test]
+    fn tchain_list_node_ids_returns_subject_pairs() {
+        let s = test_storage();
+        let now = datetime_to_f64(&Utc::now());
+        let tx = s.conn.unchecked_transaction().expect("tx");
+        // A well-formed chain node.
+        tx.execute(
+            "INSERT INTO nodes (id, node_kind, namespace, content, attributes, created_at, updated_at) \
+             VALUES ('tchain-mel', 'memory', 'default', 'mel', '{\"entity_id\":\"ent-mel\"}', ?, ?)",
+            params![now, now],
+        )
+        .expect("chain node");
+        // A chain-shaped id but missing entity_id → skipped.
+        tx.execute(
+            "INSERT INTO nodes (id, node_kind, namespace, content, attributes, created_at, updated_at) \
+             VALUES ('tchain-broken', 'memory', 'default', 'x', '{}', ?, ?)",
+            params![now, now],
+        )
+        .expect("broken node");
+        // A non-chain memory → not matched by the LIKE.
+        tx.execute(
+            "INSERT INTO nodes (id, node_kind, namespace, content, created_at, updated_at) \
+             VALUES ('mem-1', 'memory', 'default', 'y', ?, ?)",
+            params![now, now],
+        )
+        .expect("plain memory");
+        tx.commit().expect("commit");
+
+        let listed = s
+            .list_temporal_chain_node_ids(Some("default"))
+            .expect("list ok");
+        assert_eq!(
+            listed,
+            vec![("tchain-mel".to_string(), "ent-mel".to_string())]
+        );
+    }
+
+    /// mcr-t5 — full driver decay/recompose: a subject with ≥2 dated events
+    /// composes a chain; after one source memory node is removed (decay) it
+    /// drops below the floor, and the next pass garbage-collects the stale chain
+    /// node along with its provenance + subject-link edges (design §5.2a).
+    #[test]
+    fn tchain_driver_gc_removes_chain_when_subject_decays() {
+        let mut s = test_storage();
+        let now = datetime_to_f64(&Utc::now());
+        {
+            let tx = s.conn.unchecked_transaction().expect("tx");
+            Storage::insert_entity_node_row(
+                &tx,
+                "Melanie",
+                "Melanie",
+                r#"{"entity_type":"person"}"#,
+                "default",
+                now,
+                now,
+            )
+            .expect("entity node");
+            seed_occurred_on(
+                &tx,
+                "e1",
+                "Melanie",
+                "2023-03-12",
+                "m1",
+                "pottery class",
+                now,
+            );
+            seed_occurred_on(&tx, "e2", "Melanie", "2023-07-05", "m2", "museum trip", now);
+            tx.commit().expect("commit");
+        }
+
+        let settings = crate::synthesis::temporal_chain::TemporalChainSettings {
+            enabled: true,
+            ..Default::default()
+        };
+
+        // Pass 1: composes the chain (no embedder → FTS-only, link still runs).
+        let r1 =
+            crate::synthesis::temporal_chain::synthesize_temporal_chains(&mut s, &settings, None)
+                .expect("pass 1 ok");
+        assert_eq!(r1.chains_written, 1, "one chain composed");
+        assert_eq!(r1.chains_removed, 0, "nothing to GC on first pass");
+        let chain_id = crate::synthesis::temporal_chain::chain_memory_id("Melanie");
+        assert!(s.memory_exists(&chain_id).expect("exists"), "chain present");
+
+        // Decay: forget one source so Melanie now has only 1 live dated event.
+        // Soft-delete is the default decay path (memory.rs forget_bulk); the
+        // gather query excludes soft-deleted provenance memories, so the event
+        // count drops and the subject falls below the floor.
+        s.soft_delete("m2").expect("decay m2");
+
+        // Pass 2: Melanie drops below min_events=2 → chain GC'd.
+        let r2 =
+            crate::synthesis::temporal_chain::synthesize_temporal_chains(&mut s, &settings, None)
+                .expect("pass 2 ok");
+        assert_eq!(r2.candidates_considered, 0, "subject no longer qualifies");
+        assert_eq!(r2.chains_removed, 1, "stale chain garbage-collected");
+        assert!(
+            !s.memory_exists(&chain_id).expect("exists"),
+            "chain node removed after subject decayed below floor"
+        );
+        // Its derived_from edges are gone too (hard_delete_cascade clears them).
+        let edge_count: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM edges WHERE source_id = ?1 \
+                 AND edge_kind = 'provenance' AND predicate = 'derived_from'",
+                params![chain_id],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(
+            edge_count, 0,
+            "provenance edges cascaded with the chain node"
+        );
+    }
+}
+
+#[cfg(test)]
+mod iss253_fts_terms {
+    use super::*;
+
+    #[test]
+    fn stopwords_and_single_cjk_chars_are_dropped() {
+        let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(fts_query_terms(&w(&["horoscope", "报告", "里", "的", "破折号", "问题", "怎么", "修"])), w(&["horoscope", "报告", "破折号"]));
+        assert_eq!(fts_query_terms(&w(&["how", "to", "fix", "the", "LoCoMo", "recall"])), w(&["fix", "LoCoMo", "recall"]));
+        // all-stopword query keeps its terms rather than losing the channel
+        assert_eq!(fts_query_terms(&w(&["的", "了"])), w(&["的", "了"]));
     }
 }

@@ -611,3 +611,113 @@ fn iss118_same_ns_with_inverted_id_order_still_canonicalises() {
     assert_eq!(src, "alpha", "canonical = min(id) under same ns");
     assert_eq!(tgt, "beta");
 }
+
+// ---------------------------------------------------------------
+// ISS-234 AC-1 (§8.5): table-presence-driven namespace lookup
+// ---------------------------------------------------------------
+
+/// The T34a→T39 window state: a memory row exists ONLY in `nodes`
+/// (legacy `memories` write stopped under unified_substrate). The
+/// hebbian dedup's ns lookup must resolve the namespace from `nodes`
+/// via the COALESCE chain — pre-fix it read `memories` only, so a
+/// nodes-only endpoint fell back to '' and cross-NS canonicalization
+/// used the wrong tuple order.
+#[test]
+fn iss234_ns_lookup_resolves_from_nodes_when_memories_row_absent() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("h.db");
+
+    {
+        let storage = Storage::new(&db_path).unwrap();
+        let conn = storage.connection();
+        // Endpoint rows in `nodes` ONLY (post-T34a shape): ns chosen so
+        // ns-order inverts id-order — "hub" > "apple" by id, but
+        // ("ns_aaa","hub") < ("ns_zzz","apple") by tuple.
+        for (id, ns) in [("hub", "ns_aaa"), ("apple", "ns_zzz")] {
+            conn.execute(
+                "INSERT INTO nodes (id, node_kind, namespace, content, created_at, updated_at) \
+                 VALUES (?1, 'memory', ?2, 'c', 1000.0, 1000.0)",
+                params![id, ns],
+            )
+            .unwrap();
+        }
+        // Canonical-by-tuple row: source=("ns_aaa","hub").
+        conn.execute(
+            "INSERT INTO hebbian_links \
+             (source_id, target_id, strength, coactivation_count, \
+              temporal_forward, temporal_backward, direction, \
+              created_at, namespace) \
+             VALUES ('hub', 'apple', 0.5, 2, 0, 0, 'bidirectional', 1000.0, 'ns_aaa')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Reopen → migration runs. A memories-only lookup resolves both
+    // endpoints to '' and compares raw ids ("hub" > "apple") → row
+    // deleted. The nodes-aware lookup keeps it.
+    {
+        let storage = Storage::new(&db_path).unwrap();
+        let n = count_links_for_pair(&storage, "hub", "apple");
+        assert_eq!(
+            n, 1,
+            "ISS-234 §8.5: nodes-only endpoints must resolve their namespace \
+             from `nodes` (pre-fix the row was wrongly deleted)"
+        );
+    }
+}
+
+/// Post-T39 simulation: `memories` table DROPPED entirely. The dedup
+/// must not error (`no such table: memories` would be the mirror image
+/// of the original 212-failure regression) and must still canonicalize
+/// via `nodes`.
+#[test]
+fn iss234_migration_survives_memories_table_dropped() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("h.db");
+
+    {
+        let storage = Storage::new(&db_path).unwrap();
+        let conn = storage.connection();
+        for (id, ns) in [("hub", "ns_aaa"), ("apple", "ns_zzz")] {
+            conn.execute(
+                "INSERT INTO nodes (id, node_kind, namespace, content, created_at, updated_at) \
+                 VALUES (?1, 'memory', ?2, 'c', 1000.0, 1000.0)",
+                params![id, ns],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO hebbian_links \
+             (source_id, target_id, strength, coactivation_count, \
+              temporal_forward, temporal_backward, direction, \
+              created_at, namespace) \
+             VALUES ('hub', 'apple', 0.5, 2, 0, 0, 'bidirectional', 1000.0, 'ns_aaa')",
+            [],
+        )
+        .unwrap();
+        // Simulate T39: drop the legacy table (and its FTS shadow so no
+        // dangling triggers fire).
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS memories_fts_insert; \
+             DROP TRIGGER IF EXISTS memories_fts_update; \
+             DROP TRIGGER IF EXISTS memories_fts_delete; \
+             DROP TABLE IF EXISTS memories_fts; \
+             DROP TABLE IF EXISTS memories;",
+        )
+        .unwrap();
+    }
+
+    // Reopen. Storage::new re-creates `memories` for now (pre-Phase-F
+    // bootstrap), but the dedup migration itself must not depend on it
+    // having the rows — namespace comes from `nodes`.
+    {
+        let storage = Storage::new(&db_path).unwrap();
+        let n = count_links_for_pair(&storage, "hub", "apple");
+        assert_eq!(
+            n, 1,
+            "ISS-234 §8.5: canonicalization must work when the legacy \
+             `memories` rows are gone (T39 shape)"
+        );
+    }
+}

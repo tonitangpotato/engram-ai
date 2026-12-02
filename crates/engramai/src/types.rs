@@ -79,13 +79,13 @@ pub struct AclEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryType {
-    /// Factual knowledge: "SaltyHall uses Supabase"
+    /// Factual knowledge: "the app uses Supabase"
     Factual,
     /// Episodic events: "On Feb 2 we shipped 10 features"
     Episodic,
-    /// Relational knowledge: "potato prefers action over discussion"
+    /// Relational knowledge: "alice prefers action over discussion"
     Relational,
-    /// Emotional memories: "potato said I kinda like you"
+    /// Emotional memories: "alice said I kinda like you"
     Emotional,
     /// Procedural knowledge: "Use www.moltbook.com not moltbook.com"
     Procedural,

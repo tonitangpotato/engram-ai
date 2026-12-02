@@ -109,8 +109,8 @@ const PROBE_QUERIES: &[&str] = &[
     "GOAL satisfies edge",
     "agentctl orchestrator",
     "interview prep code",
-    "autoalpha trading",
-    "xinfluencer scrape",
+    "alpha strategy trading",
+    "social media scrape",
 ];
 
 #[derive(Debug, Serialize)]

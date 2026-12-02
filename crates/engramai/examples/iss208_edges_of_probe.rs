@@ -73,11 +73,9 @@ fn main() {
     println!("=== ISS-208 edges_of probe ===");
     println!("DB: {db_path}\n");
 
-    let mut conn = rusqlite::Connection::open_with_flags(
-        &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .expect("open DB read-only");
+    let mut conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open DB read-only");
 
     probe_one(&mut conn, "Caroline", CAROLINE, 31);
     probe_one(&mut conn, "Melanie", MELANIE, 17);

@@ -157,10 +157,7 @@ pub fn personalized_pagerank(
     // Resolve seeds → indices, dropping unknown ids. BTreeSet for
     // deterministic ordering and dedup (duplicate seeds must not get
     // double personalization mass).
-    let seed_idx: BTreeSet<usize> = seeds
-        .iter()
-        .filter_map(|s| adj.index_of(s))
-        .collect();
+    let seed_idx: BTreeSet<usize> = seeds.iter().filter_map(|s| adj.index_of(s)).collect();
     if seed_idx.is_empty() {
         return None;
     }
@@ -212,13 +209,7 @@ pub fn personalized_pagerank(
         }
     }
 
-    Some(
-        adj.ids
-            .iter()
-            .cloned()
-            .zip(x.iter().copied())
-            .collect(),
-    )
+    Some(adj.ids.iter().cloned().zip(x.iter().copied()).collect())
 }
 
 #[cfg(test)]
@@ -262,7 +253,10 @@ mod tests {
 
         // Probability mass sums to ~1.
         let total: f64 = scores.values().sum();
-        assert!((total - 1.0).abs() < 1e-6, "mass should sum to 1, got {total}");
+        assert!(
+            (total - 1.0).abs() < 1e-6,
+            "mass should sum to 1, got {total}"
+        );
     }
 
     /// A node present only as an isolated seed (no edges) is a dangling
@@ -278,15 +272,14 @@ mod tests {
         // Self-loop is skipped → "lone" has no neighbors → dangling.
         assert!(adj.index_of("lone").is_some());
 
-        let scores = personalized_pagerank(
-            &adj,
-            &["lone".to_string()],
-            &PprConfig::default(),
-        )
-        .unwrap();
+        let scores =
+            personalized_pagerank(&adj, &["lone".to_string()], &PprConfig::default()).unwrap();
 
         let total: f64 = scores.values().sum();
-        assert!((total - 1.0).abs() < 1e-6, "mass should sum to 1, got {total}");
+        assert!(
+            (total - 1.0).abs() < 1e-6,
+            "mass should sum to 1, got {total}"
+        );
         // The dangling seed keeps the bulk of the mass (teleport +
         // dangling redistribution both return to it).
         assert!(scores["lone"] > scores["a"]);
@@ -315,7 +308,12 @@ mod tests {
     /// insertion order (AC-2 determinism).
     #[test]
     fn deterministic_across_edge_orderings() {
-        let edges_fwd = vec![e("m1", "ent1"), e("ent1", "ent2"), e("ent2", "m2"), e("m1", "ent2")];
+        let edges_fwd = vec![
+            e("m1", "ent1"),
+            e("ent1", "ent2"),
+            e("ent2", "m2"),
+            e("m1", "ent2"),
+        ];
         let mut edges_rev = edges_fwd.clone();
         edges_rev.reverse();
 
@@ -344,12 +342,7 @@ mod tests {
         let cfg = PprConfig::default();
 
         let once = personalized_pagerank(&adj, &["a".to_string()], &cfg).unwrap();
-        let twice = personalized_pagerank(
-            &adj,
-            &["a".to_string(), "a".to_string()],
-            &cfg,
-        )
-        .unwrap();
+        let twice = personalized_pagerank(&adj, &["a".to_string(), "a".to_string()], &cfg).unwrap();
 
         for (id, v1) in &once {
             assert!(v1.to_bits() == twice[id].to_bits(), "node {id} diverged");
@@ -386,12 +379,8 @@ mod tests {
         let adj = Adjacency::from_edges([e("a", "b"), e("b", "c")]);
         let cfg = PprConfig::default();
 
-        let mixed = personalized_pagerank(
-            &adj,
-            &["a".to_string(), "ghost".to_string()],
-            &cfg,
-        )
-        .unwrap();
+        let mixed =
+            personalized_pagerank(&adj, &["a".to_string(), "ghost".to_string()], &cfg).unwrap();
         let pure = personalized_pagerank(&adj, &["a".to_string()], &cfg).unwrap();
 
         for (id, v) in &pure {

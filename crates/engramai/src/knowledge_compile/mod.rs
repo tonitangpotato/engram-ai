@@ -98,6 +98,40 @@ use crate::graph::audit::{PipelineKind, RunStatus};
 use crate::graph::store::{GraphRead, GraphWrite, SqliteGraphStore};
 use crate::memory::Memory;
 
+/// ISS-078 cluster-collapse guard predicate.
+///
+/// Returns `true` when a cluster of `cluster_size` memories, drawn from a
+/// run of `total_candidates`, is "oversized" — i.e. the run is large enough
+/// that a single cluster covering more than `max_coverage` of it is a
+/// pathological super-cluster (the corpus restated) rather than a theme, and
+/// should NOT be compiled into a topic.
+///
+/// On homogeneous corpora the embedding clusterer can collapse (nearly) all
+/// candidates into one super-cluster that then matches every Abstract query
+/// and crowds out Factual/Episodic candidates in fusion (ISS-106/RUN-0026
+/// regressed LoCoMo J 0.559→0.342 exactly this way).
+///
+/// The guard is deliberately gated on an absolute floor `min_run` so it does
+/// NOT punish small namespaces, where a single legitimate topic naturally
+/// covers most memories (e.g. a 3-memory run forming one cluster is normal,
+/// not a collapse). Only once a run has ≥ `min_run` memories does a >
+/// `max_coverage` cluster indicate the homogeneous-collapse pathology.
+///
+/// `max_coverage >= 1.0` disables the fraction test (nothing is ever
+/// oversized). A run below the floor, or with zero candidates, is never
+/// oversized.
+pub(crate) fn is_oversized_cluster(
+    cluster_size: usize,
+    total_candidates: usize,
+    max_coverage: f32,
+    min_run: usize,
+) -> bool {
+    if max_coverage >= 1.0 || total_candidates == 0 || total_candidates < min_run {
+        return false;
+    }
+    (cluster_size as f32) > max_coverage * total_candidates as f32
+}
+
 /// Entry point for one knowledge-compile run over `namespace`.
 ///
 /// This is the body that `Memory::compile_knowledge` should call once the
@@ -156,8 +190,14 @@ where
         "local_run_id": run_id_local,
     });
     let pipeline_run_id = {
+        // ISS-158 parity: the store must decode topic/entity vectors at the
+        // configured dim, not the crate default — otherwise a non-768 embedder
+        // fails every topic write (DimMismatch) and every topic read (Invariant).
+        let dim = memory.embedding_config().dimensions;
         let conn = memory.storage_mut().connection_mut();
-        let mut store = SqliteGraphStore::new(conn).with_namespace(namespace);
+        let mut store = SqliteGraphStore::new(conn)
+            .with_namespace(namespace)
+            .with_embedding_dim(dim);
         store.begin_pipeline_run(PipelineKind::KnowledgeCompile, input_summary)?
     };
 
@@ -165,6 +205,16 @@ where
     let candidates = select_candidates(memory, namespace, config)?;
     let candidates_considered = candidates.len();
     metrics.record_candidates(candidates_considered);
+
+    // ISS-244: high-water mark for this batch = the newest `created_at`
+    // among the candidates actually selected. Written into the run's
+    // `output_summary` ONLY on successful completion (below), so the next
+    // run's K1 picks up strictly after this slice. `None` when the batch
+    // is empty (nothing to advance past).
+    let batch_high_water: Option<f64> = candidates
+        .iter()
+        .map(|c| c.created_at_secs)
+        .fold(None, |acc, v| Some(acc.map_or(v, |m: f64| m.max(v))));
 
     if candidates.is_empty() {
         // Close run with zero-counter summary; not a failure.
@@ -180,6 +230,7 @@ where
             run_id: pipeline_run_id,
             candidates_considered: 0,
             clusters_formed: 0,
+            clusters_skipped_oversized: 0,
             topics_written: 0,
             topics_superseded: 0,
             llm_calls: 0,
@@ -211,9 +262,35 @@ where
     let mut topics_written = 0;
     let mut topics_superseded = 0;
     let mut llm_calls = 0;
+    let mut clusters_skipped_oversized = 0;
     let deadline = started + config.compile_max_duration;
 
     for cluster in &clusters {
+        // ISS-078 — cluster-collapse guard. On homogeneous corpora the
+        // embedding clusterer can collapse (nearly) all candidates into a
+        // single super-cluster. Compiling it yields a topic that matches
+        // every Abstract query and crowds out Factual/Episodic candidates
+        // in fusion (ISS-106/RUN-0026 regressed J 0.559→0.342 this way).
+        // Such a cluster is the corpus restated, not a theme — skip it.
+        // `candidates_considered > 0` is guaranteed here (empty candidate
+        // set returns early above). `max_cluster_coverage >= 1.0` disables.
+        if is_oversized_cluster(
+            cluster.memory_ids.len(),
+            candidates_considered,
+            config.max_cluster_coverage,
+            config.cluster_guard_min_run,
+        ) {
+            clusters_skipped_oversized += 1;
+            log::info!(
+                "knowledge_compile: skipping super-cluster in run {pipeline_run_id} \
+                 ({namespace}): {} of {} candidate memories (> {:.0}% coverage guard)",
+                cluster.memory_ids.len(),
+                candidates_considered,
+                config.max_cluster_coverage * 100.0,
+            );
+            continue;
+        }
+
         if Instant::now() >= deadline {
             // Timeout: stop the loop, mark partial. §5bis.5: completed
             // clusters are kept (each was committed in its own inner tx).
@@ -221,6 +298,11 @@ where
                 topics_written,
                 topics_superseded,
                 llm_calls,
+                // ISS-244: a timed-out run must NOT advance the watermark —
+                // the unprocessed tail of this batch would be skipped
+                // forever. Next run reprocesses (idempotent via K3
+                // supersession).
+                high_water_created_at: None,
             };
             finish_run(
                 memory,
@@ -239,6 +321,7 @@ where
                 run_id: pipeline_run_id,
                 candidates_considered,
                 clusters_formed: clusters.len(),
+                clusters_skipped_oversized,
                 topics_written,
                 topics_superseded,
                 llm_calls,
@@ -285,6 +368,9 @@ where
         topics_written,
         topics_superseded,
         llm_calls,
+        // ISS-244: advance the watermark only on this fully-completed
+        // success path. Timeout/failed paths above leave it `None`.
+        high_water_created_at: batch_high_water,
     };
     finish_run(
         memory,
@@ -299,6 +385,7 @@ where
         run_id: pipeline_run_id,
         candidates_considered,
         clusters_formed: clusters.len(),
+        clusters_skipped_oversized,
         topics_written,
         topics_superseded,
         llm_calls,
@@ -315,6 +402,12 @@ struct CompileSummary {
     topics_written: usize,
     topics_superseded: usize,
     llm_calls: usize,
+    /// K1 high-water mark (ISS-244): the max `created_at` (seconds) over
+    /// the candidate batch this run compiled. `Some` ONLY on a successful
+    /// run that processed a non-empty batch — this is what makes the next
+    /// run's `select_candidates` incremental. Left `None` on failure /
+    /// timeout / empty-batch so the un-processed tail is never skipped.
+    high_water_created_at: Option<f64>,
 }
 
 fn finish_run(
@@ -325,13 +418,25 @@ fn finish_run(
     summary: CompileSummary,
     error_detail: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let output = serde_json::json!({
+    let mut output = serde_json::json!({
         "topics_written": summary.topics_written,
         "topics_superseded": summary.topics_superseded,
         "llm_calls": summary.llm_calls,
     });
+    // ISS-244: only advance the watermark when we actually have one — i.e.
+    // a successful run over a non-empty batch. `read_watermark` keys off
+    // this exact field.
+    if let Some(hw) = summary.high_water_created_at {
+        output["high_water_created_at"] = serde_json::json!(hw);
+    }
+    // ISS-158 parity: the store must decode topic/entity vectors at the
+    // configured dim, not the crate default — otherwise a non-768 embedder
+    // fails every topic write (DimMismatch) and every topic read (Invariant).
+    let dim = memory.embedding_config().dimensions;
     let conn = memory.storage_mut().connection_mut();
-    let mut store = SqliteGraphStore::new(conn).with_namespace(namespace);
+    let mut store = SqliteGraphStore::new(conn)
+        .with_namespace(namespace)
+        .with_embedding_dim(dim);
     store.finish_pipeline_run(run_id, status, Some(output), error_detail.as_deref())?;
     Ok(())
 }
@@ -346,8 +451,14 @@ pub fn list_topics(
     include_superseded: bool,
     limit: usize,
 ) -> Result<Vec<crate::graph::topic::KnowledgeTopic>, Box<dyn std::error::Error>> {
+    // ISS-158 parity: the store must decode topic/entity vectors at the
+    // configured dim, not the crate default — otherwise a non-768 embedder
+    // fails every topic write (DimMismatch) and every topic read (Invariant).
+    let dim = memory.embedding_config().dimensions;
     let conn = memory.storage_mut().connection_mut();
-    let store = SqliteGraphStore::new(conn).with_namespace(namespace);
+    let store = SqliteGraphStore::new(conn)
+        .with_namespace(namespace)
+        .with_embedding_dim(dim);
     Ok(store.list_topics(namespace, include_superseded, limit)?)
 }
 

@@ -46,11 +46,9 @@ fn main() {
     println!("DB: {db_path}\n");
 
     // Read-only connection to the live DB.
-    let mut conn = rusqlite::Connection::open_with_flags(
-        &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .expect("open DB read-only");
+    let mut conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open DB read-only");
 
     // Resolve Caroline's full UUID from the prefix (the node carrying the
     // 31 OccurredOn edges).
@@ -109,7 +107,11 @@ fn main() {
 
     println!("\n--- earliest 6 dated episodes (date ASC) ---");
     for (d, mid) in dated.iter().take(6) {
-        let marker = if mid.starts_with(GOLD_MEM_PREFIX) { "  <== GOLD" } else { "" };
+        let marker = if mid.starts_with(GOLD_MEM_PREFIX) {
+            "  <== GOLD"
+        } else {
+            ""
+        };
         println!("  {d}  {}{marker}", &mid[..mid.len().min(12)]);
     }
 
@@ -131,7 +133,10 @@ fn main() {
     for r in 1..=5usize {
         let admitted: Vec<&String> = dated.iter().take(r).map(|(_, m)| m).collect();
         let gold_in = admitted.iter().any(|m| m.starts_with(GOLD_MEM_PREFIX));
-        println!("  R={r}: admitted {} episode(s), gold_in_pool={gold_in}", admitted.len());
+        println!(
+            "  R={r}: admitted {} episode(s), gold_in_pool={gold_in}",
+            admitted.len()
+        );
         assert!(
             gold_in,
             "gold episode must be admitted for R={r} (it is the earliest)"

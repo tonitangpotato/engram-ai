@@ -1319,12 +1319,12 @@ mod tests {
         let a = MemorySnapshot::test_with_dimensions(
             "a",
             "Rust is the best",
-            mk_dim(Some("prefers Rust"), Some("potato"), Some("coding"), None),
+            mk_dim(Some("prefers Rust"), Some("alice"), Some("coding"), None),
         );
         let b = MemorySnapshot::test_with_dimensions(
             "b",
             "Go is better",
-            mk_dim(Some("prefers Go"), Some("potato"), Some("coding"), None),
+            mk_dim(Some("prefers Go"), Some("alice"), Some("coding"), None),
         );
         let conflict = detect_pair_dimensional_conflict(&a, &b);
         let c = conflict.expect("conflict must be flagged");
@@ -1344,12 +1344,12 @@ mod tests {
         let a = MemorySnapshot::test_with_dimensions(
             "a",
             "",
-            mk_dim(Some("prefers X"), Some("potato"), Some("coding"), None),
+            mk_dim(Some("prefers X"), Some("alice"), Some("coding"), None),
         );
         let b = MemorySnapshot::test_with_dimensions(
             "b",
             "",
-            mk_dim(Some("prefers Y"), Some("potato"), Some("trading"), None),
+            mk_dim(Some("prefers Y"), Some("alice"), Some("trading"), None),
         );
         assert!(detect_pair_dimensional_conflict(&a, &b).is_none());
     }
@@ -1374,12 +1374,12 @@ mod tests {
         let a = MemorySnapshot::test_with_dimensions(
             "a",
             "",
-            mk_dim(Some("prefers Rust"), Some("potato"), Some("coding"), None),
+            mk_dim(Some("prefers Rust"), Some("alice"), Some("coding"), None),
         );
         let b = MemorySnapshot::test_with_dimensions(
             "b",
             "",
-            mk_dim(Some("PREFERS RUST"), Some("potato"), Some("coding"), None),
+            mk_dim(Some("PREFERS RUST"), Some("alice"), Some("coding"), None),
         );
         assert!(
             detect_pair_dimensional_conflict(&a, &b).is_none(),
@@ -1394,7 +1394,7 @@ mod tests {
         let b = MemorySnapshot::test_with_dimensions(
             "b",
             "new",
-            mk_dim(Some("prefers X"), Some("potato"), Some("coding"), None),
+            mk_dim(Some("prefers X"), Some("alice"), Some("coding"), None),
         );
         assert!(detect_pair_dimensional_conflict(&a, &b).is_none());
     }
@@ -1406,7 +1406,7 @@ mod tests {
             "Rust then",
             mk_dim(
                 Some("prefers Rust"),
-                Some("potato"),
+                Some("alice"),
                 Some("coding"),
                 Some("2025-01-01"),
             ),
@@ -1416,7 +1416,7 @@ mod tests {
             "Go now",
             mk_dim(
                 Some("prefers Go"),
-                Some("potato"),
+                Some("alice"),
                 Some("coding"),
                 Some("2026-01-01"),
             ),
@@ -1447,17 +1447,17 @@ mod tests {
     fn iss020_p0_5_scan_multiple_memories() {
         let c_rust_2025 = mk_dim(
             Some("prefers Rust"),
-            Some("potato"),
+            Some("alice"),
             Some("coding"),
             Some("2025-01-01"),
         );
         let c_go_2026 = mk_dim(
             Some("prefers Go"),
-            Some("potato"),
+            Some("alice"),
             Some("coding"),
             Some("2026-01-01"),
         );
-        let trading = mk_dim(Some("bullish ETH"), Some("potato"), Some("trading"), None);
+        let trading = mk_dim(Some("bullish ETH"), Some("alice"), Some("trading"), None);
         let mems = vec![
             MemorySnapshot::test_with_dimensions("m1", "c1", c_rust_2025),
             MemorySnapshot::test_with_dimensions("m2", "c2", c_go_2026),

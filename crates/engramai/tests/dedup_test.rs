@@ -820,3 +820,144 @@ fn test_merge_count_increments() {
         "merge_count should be 3 after 3 merges"
     );
 }
+
+// === ISS-239: dedup temporal guard — live end-to-end tests ==================
+//
+// These exercise the FULL write path (`store_raw` → `add_raw` → dedup check →
+// temporal guard) with real embeddings from a local Ollama instance. They
+// self-skip when Ollama is unreachable so CI without Ollama stays green.
+
+/// True when a local Ollama with the default embedding model responds.
+fn ollama_up() -> bool {
+    use engramai::embeddings::EmbeddingProvider;
+    let provider = EmbeddingProvider::new(engramai::embeddings::EmbeddingConfig::default());
+    provider.is_available()
+}
+
+/// Helper: Memory with dedup ON and the ISS-239 guard set to `hours`.
+/// No extractor (Path B) — content is stored verbatim, dedup runs on the
+/// real Ollama embedding, which is exactly the layer the guard protects.
+fn setup_memory_with_guard(
+    hours: Option<i64>,
+) -> (Memory, tempfile::TempDir) {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("test.db");
+    let mut config = MemoryConfig::default();
+    config.dedup_enabled = true;
+    config.dedup_threshold = 0.95;
+    config.dedup_temporal_guard_hours = hours;
+    let memory = Memory::new(db_path.to_str().unwrap(), Some(config)).unwrap();
+    (memory, dir)
+}
+
+fn store_at(
+    mem: &mut Memory,
+    content: &str,
+    occurred_at: chrono::DateTime<chrono::Utc>,
+) -> engramai::store_api::RawStoreOutcome {
+    let meta = engramai::store_api::StorageMeta {
+        occurred_at: Some(occurred_at),
+        memory_type_hint: Some(MemoryType::Episodic),
+        ..Default::default()
+    };
+    mem.store_raw(content, meta).unwrap()
+}
+
+/// Extract the single StoreOutcome from a Stored raw outcome.
+fn single_outcome(
+    raw: engramai::store_api::RawStoreOutcome,
+) -> engramai::store_api::StoreOutcome {
+    match raw {
+        engramai::store_api::RawStoreOutcome::Stored(v) => {
+            assert_eq!(v.len(), 1, "Path B stores exactly one fact");
+            v.into_iter().next().unwrap()
+        }
+        other => panic!("expected Stored outcome, got {:?}", other),
+    }
+}
+
+#[test]
+fn iss239_live_guard_off_merges_distinct_instances() {
+    // Baseline (guard disabled): identical text months apart still merges —
+    // this IS the ISS-239 bug being reproduced, proving the test detects it.
+    if !ollama_up() {
+        eprintln!("skipping: Ollama not available");
+        return;
+    }
+    let (mut mem, _dir) = setup_memory_with_guard(None);
+    let t1 = chrono::Utc::now() - chrono::Duration::days(200);
+    let t2 = chrono::Utc::now();
+
+    let o1 = single_outcome(store_at(&mut mem, "Evan bought a Prius", t1));
+    let o2 = single_outcome(store_at(&mut mem, "Evan bought a Prius", t2));
+
+    let id1 = o1.id().clone();
+    match o2 {
+        engramai::store_api::StoreOutcome::Merged { id, .. } => {
+            assert_eq!(id, id1, "guard off: second instance merges into first");
+        }
+        engramai::store_api::StoreOutcome::Inserted { .. } => {
+            panic!("guard off: identical text should have deduped (is Ollama embedding degenerate?)");
+        }
+    }
+    assert_eq!(mem.stats().unwrap().total_memories, 1);
+}
+
+#[test]
+fn iss239_live_guard_blocks_merge_preserves_both_dates() {
+    // Guard ON (48h): the same two adds now produce TWO rows, each keeping
+    // its own occurred_at — the count-question fix.
+    if !ollama_up() {
+        eprintln!("skipping: Ollama not available");
+        return;
+    }
+    let (mut mem, _dir) = setup_memory_with_guard(Some(48));
+    let t1 = chrono::Utc::now() - chrono::Duration::days(200);
+    let t2 = chrono::Utc::now();
+
+    let o1 = single_outcome(store_at(&mut mem, "Evan bought a Prius", t1));
+    let o2 = single_outcome(store_at(&mut mem, "Evan bought a Prius", t2));
+
+    let id1 = o1.id().clone();
+    let id2 = match o2 {
+        engramai::store_api::StoreOutcome::Inserted { id } => id,
+        engramai::store_api::StoreOutcome::Merged { .. } => {
+            panic!("guard on: 200-days-apart instances must NOT merge")
+        }
+    };
+    assert_ne!(id1, id2);
+    assert_eq!(mem.stats().unwrap().total_memories, 2);
+
+    // Both rows keep their own event time (dates within 1h of what we set —
+    // exact equality modulo storage precision).
+    let r1 = mem.get(&id1).unwrap().expect("row 1 exists");
+    let r2 = mem.get(&id2).unwrap().expect("row 2 exists");
+    let d1 = r1.occurred_at.expect("row 1 keeps occurred_at");
+    let d2 = r2.occurred_at.expect("row 2 keeps occurred_at");
+    assert!((d1 - t1).num_minutes().abs() < 60, "row 1 date preserved");
+    assert!((d2 - t2).num_minutes().abs() < 60, "row 2 date preserved");
+}
+
+#[test]
+fn iss239_live_guard_still_merges_same_day_restatement() {
+    // Guard ON: a re-statement 5h later is INSIDE the window → still dedups.
+    // Proves the guard doesn't break legitimate dedup.
+    if !ollama_up() {
+        eprintln!("skipping: Ollama not available");
+        return;
+    }
+    let (mut mem, _dir) = setup_memory_with_guard(Some(48));
+    let t1 = chrono::Utc::now() - chrono::Duration::hours(5);
+    let t2 = chrono::Utc::now();
+
+    let _o1 = single_outcome(store_at(&mut mem, "Evan bought a Prius", t1));
+    let o2 = single_outcome(store_at(&mut mem, "Evan bought a Prius", t2));
+
+    match o2 {
+        engramai::store_api::StoreOutcome::Merged { .. } => {}
+        engramai::store_api::StoreOutcome::Inserted { .. } => {
+            panic!("guard on: same-day restatement should still dedup")
+        }
+    }
+    assert_eq!(mem.stats().unwrap().total_memories, 1);
+}

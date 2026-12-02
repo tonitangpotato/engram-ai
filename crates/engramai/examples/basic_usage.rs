@@ -20,14 +20,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Add memories
     println!("Adding memories...");
     let _id1 = mem.add(
-        "potato prefers action over discussion",
+        "alice prefers action over discussion",
         MemoryType::Relational,
         Some(0.7),
         None,
         None,
     )?;
     let _id2 = mem.add(
-        "SaltyHall uses Supabase for database",
+        "The app uses Supabase for its database",
         MemoryType::Factual,
         Some(0.5),
         None,
@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,
     )?;
     let id4 = mem.add(
-        "potato said I kinda like you",
+        "alice said I kinda like you",
         MemoryType::Emotional,
         Some(0.95),
         None,
@@ -58,8 +58,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Added 5 memories\n");
 
     // Recall
-    println!("--- Recall: 'what does potato like?' ---");
-    let results = mem.recall("what does potato like?", 3, None, None)?;
+    println!("--- Recall: 'what does alice like?' ---");
+    let results = mem.recall("what does alice like?", 3, None, None)?;
     for r in &results {
         println!(
             "  [{:10}] conf={:.2} act={:.2} | {}",

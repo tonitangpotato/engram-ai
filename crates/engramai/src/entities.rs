@@ -358,15 +358,15 @@ mod tests {
     fn test_known_entity_extraction() {
         let config = EntityConfig {
             known_projects: vec!["IronClaw".to_string(), "Engram".to_string()],
-            known_people: vec!["potato".to_string()],
+            known_people: vec!["alice".to_string()],
             known_technologies: vec!["Rust".to_string(), "Supabase".to_string()],
             ..Default::default()
         };
         let extractor = EntityExtractor::new(&config);
-        let entities = extractor.extract("potato is building IronClaw in Rust");
+        let entities = extractor.extract("alice is building IronClaw in Rust");
 
         let names: Vec<&str> = entities.iter().map(|e| e.name.as_str()).collect();
-        assert!(names.contains(&"potato"));
+        assert!(names.contains(&"alice"));
         assert!(names.contains(&"IronClaw"));
         assert!(names.contains(&"Rust"));
     }
@@ -437,14 +437,14 @@ mod tests {
     #[test]
     fn test_dedup() {
         let config = EntityConfig {
-            known_people: vec!["potato".to_string()],
+            known_people: vec!["alice".to_string()],
             ..Default::default()
         };
         let extractor = EntityExtractor::new(&config);
-        let entities = extractor.extract("potato and potato again");
+        let entities = extractor.extract("alice and alice again");
 
-        let potato_count = entities.iter().filter(|e| e.normalized == "potato").count();
-        assert_eq!(potato_count, 1);
+        let alice_count = entities.iter().filter(|e| e.normalized == "alice").count();
+        assert_eq!(alice_count, 1);
     }
 
     #[test]

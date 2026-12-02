@@ -3,7 +3,7 @@
 //!
 //! Reads /tmp/iss201_window_verify.json (real conv-26 SEMANTIC-GAP cases:
 //! gold turn + its 4 preceding turns, pulled from the fixture) and feeds each
-//! through the EXACT production framing used by engram-bench locomo.rs
+//! through the EXACT production framing used by <project> locomo.rs
 //! sliding-window ingest, so this proves the real code path — not a
 //! hand-crafted prompt.
 //!
@@ -29,7 +29,7 @@ struct Case {
     turn: String,
 }
 
-/// EXACT framing from engram-bench/src/drivers/locomo.rs (keep in sync).
+/// EXACT framing from <project>/src/drivers/locomo.rs (keep in sync).
 fn windowed(context: &[String], turn: &str) -> String {
     format!(
         "Prior conversation context (for coreference resolution ONLY \
@@ -98,5 +98,9 @@ fn main() {
             Err(e) => println!("  extract error: {e}"),
         }
     }
-    println!("\n==== windowed-ingest verify: {}/{} cases RETRIEVABLE ====", pass, cases.len());
+    println!(
+        "\n==== windowed-ingest verify: {}/{} cases RETRIEVABLE ====",
+        pass,
+        cases.len()
+    );
 }

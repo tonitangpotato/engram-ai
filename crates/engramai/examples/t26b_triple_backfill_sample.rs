@@ -2,7 +2,7 @@
 //!
 //! Runs the T26a `backfill_triples_from_memories` driver against a
 //! bounded sample of production memories (default: 100), then emits a
-//! markdown quality report so potato can decide whether to proceed
+//! markdown quality report so alice can decide whether to proceed
 //! with the full T26c production run (~24k rows, ~$25).
 //!
 //! # Design intent (v04-unified-substrate §8.4 T26b)

@@ -525,6 +525,7 @@ const EXTRACTION_PROMPT: &str = r#"You are a memory extraction system. Extract k
 Rules:
 - Extract concrete facts, preferences, decisions, and commitments
 - Each fact should have a self-contained core_fact (understandable without context)
+- ENUMERATION COMPLETENESS: when the text explicitly lists items (joined by commas, 'and', 'or', '、', '和'), the extracted memory MUST name EVERY listed item verbatim. NEVER compress an explicit list into a summary like "and other games", "among others", "etc." — dropping a listed member is data loss. If a list is long, split it into one memory per item (each self-contained, e.g. "John played Overwatch at the gaming tournament" / "John played Apex Legends at the gaming tournament") rather than truncating. This applies to secondary mentions too: an item recommended conditionally ("if you like SF, check out X") is still a listed item and must be preserved.
 - Fill dimensional fields ONLY if the information is explicitly present — do NOT infer or fabricate
 - Skip greetings, filler, acknowledgments
 - Rate importance 0.0-1.0 (preferences=0.6, decisions=0.8, commitments=0.9)
@@ -582,6 +583,7 @@ Field notes:
 - valence (REQUIRED): -1.0 (very negative) to 1.0 (very positive). 0.0 = neutral. Consider speaker's emotional state.
 - domain (REQUIRED): coding | trading | research | communication | general
 - All other fields: include if information is present in the text OR in core_fact. Structural fields (participants, temporal, causation) MUST be filled when relevant information exists — do not skip them just because the info is already captured in core_fact. Fields are extraction of dimensions, not deduplication.
+- Every dimensional field is always present in the output. When a dimension is genuinely absent from the text, emit an empty string "" for it — never invent content to fill it.
 
 "#;
 
@@ -592,10 +594,26 @@ pub struct AnthropicExtractorConfig {
     pub model: String,
     /// API base URL (default: "https://api.anthropic.com")
     pub api_url: String,
-    /// Maximum tokens for response (default: 1024)
+    /// Maximum tokens for response (default: 4096).
+    ///
+    /// Was 1024. A handful of Chinese-language facts with all dimensional
+    /// fields filled overflows that easily; the truncated JSON then fails to
+    /// parse and the whole extraction is silently lost.
     pub max_tokens: usize,
     /// Request timeout in seconds (default: 30)
     pub timeout_secs: u64,
+    /// Ask the API to constrain the response to [`extraction_schema`] via
+    /// `output_config.format` (default: true).
+    ///
+    /// This is the root fix for the 90% parse-failure rate observed in
+    /// production: the model emitted unescaped ASCII quotes inside Chinese
+    /// string values and occasionally drifted to the legacy field names.
+    /// With a schema the API guarantees well-formed JSON in the dimensional
+    /// shape, so the parser's heuristics become a fallback rather than the
+    /// primary path. Set to false for OpenAI-compatible or older endpoints
+    /// that reject `output_config`.
+    #[serde(default = "default_structured_output")]
+    pub structured_output: bool,
     /// Retry / backoff policy for transient HTTP failures (ISS-176).
     /// Defaults retry up to 3 times on transport errors, 5xx, 429, and
     /// transient auth errors. Set to `RetryConfig::off()` to disable.
@@ -608,11 +626,70 @@ impl Default for AnthropicExtractorConfig {
         Self {
             model: "claude-haiku-4-5-20251001".to_string(),
             api_url: "https://api.anthropic.com".to_string(),
-            max_tokens: 1024,
+            max_tokens: 4096,
             timeout_secs: 30,
             retry: RetryConfig::default(),
+            structured_output: true,
         }
     }
+}
+
+fn default_structured_output() -> bool {
+    true
+}
+
+/// JSON Schema for the dimensional extraction response, used with
+/// `output_config.format`. Mirrors [`DimensionalResponse`] / [`ExtractedFact`].
+///
+/// Every dimensional field is a required plain string rather than nullable:
+/// `deserialize_flexible_string` already maps an empty string to `None`, and
+/// keeping the schema to the plain-type subset avoids any question of which
+/// nullable encodings the API accepts. The prompt tells the model to emit ""
+/// when a dimension is absent.
+pub fn extraction_schema() -> serde_json::Value {
+    let dim = |desc: &str| {
+        serde_json::json!({
+            "type": "string",
+            "description": format!("{desc} Empty string if not present in the text.")
+        })
+    };
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "memories": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "core_fact":    { "type": "string", "description": "The essential fact, self-contained." },
+                        "participants": dim("Who was involved."),
+                        "temporal":     dim("When it happened or applies."),
+                        "location":     dim("Where, or the source."),
+                        "context":      dim("Surrounding situation."),
+                        "causation":    dim("Why; cause or motivation."),
+                        "outcome":      dim("Result or consequence."),
+                        "method":       dim("How it was done."),
+                        "relations":    dim("Relationships to other facts or entities."),
+                        "sentiment":    dim("Emotional tone."),
+                        "stance":       dim("Position or preference expressed."),
+                        "importance":   { "type": "number", "description": "0.0 to 1.0." },
+                        "tags":         { "type": "array", "items": { "type": "string" } },
+                        "confidence":   { "type": "string", "description": "certain, confident, likely, or uncertain." },
+                        "valence":      { "type": "number", "description": "-1.0 to 1.0." },
+                        "domain":       { "type": "string" }
+                    },
+                    "required": [
+                        "core_fact", "participants", "temporal", "location", "context",
+                        "causation", "outcome", "method", "relations", "sentiment", "stance",
+                        "importance", "tags", "confidence", "valence", "domain"
+                    ],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["memories"],
+        "additionalProperties": false
+    })
 }
 
 /// Extracts facts using Anthropic Claude API.
@@ -713,7 +790,7 @@ impl MemoryExtractor for AnthropicExtractor {
             text
         );
 
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.config.model,
             "max_tokens": self.config.max_tokens,
             "temperature": 0,
@@ -724,6 +801,11 @@ impl MemoryExtractor for AnthropicExtractor {
                 }
             ]
         });
+        if self.config.structured_output {
+            body["output_config"] = serde_json::json!({
+                "format": { "type": "json_schema", "schema": extraction_schema() }
+            });
+        }
 
         let url = format!("{}/v1/messages", self.config.api_url);
 
@@ -794,6 +876,19 @@ impl MemoryExtractor for AnthropicExtractor {
         };
 
         let response_json: serde_json::Value = response.json()?;
+
+        // A response cut off at max_tokens is not valid JSON. Parsing it would
+        // fail with a misleading syntax error and hide the real cause; drop it
+        // loudly instead so the limit gets raised rather than debugged as a
+        // model quirk.
+        if response_json.get("stop_reason").and_then(|v| v.as_str()) == Some("max_tokens") {
+            log::warn!(
+                "Extraction response truncated at max_tokens={} — discarding. \
+                 Raise AnthropicExtractorConfig.max_tokens.",
+                self.config.max_tokens
+            );
+            return Ok(Vec::new());
+        }
 
         // Extract the text content from the response
         let content_text = response_json
@@ -1233,6 +1328,51 @@ references against the context above so each core_fact is self-contained:\n{}",
     }
 
     #[test]
+    fn extraction_schema_required_fields_match_extracted_fact() {
+        // If someone adds a field to ExtractedFact and forgets the schema, the
+        // API will keep returning the old shape and the new field will silently
+        // stay at its default. Pin the two together.
+        let schema = extraction_schema();
+        let item = &schema["properties"]["memories"]["items"];
+        let required: Vec<&str> = item["required"]
+            .as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        let props: Vec<&str> = item["properties"].as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        assert_eq!(required.len(), props.len(), "every property must be required (plain-type subset, no nullables)");
+        for r in &required { assert!(props.contains(r), "{r} required but not defined"); }
+        // A fully-populated fact serialized by serde must have exactly the schema's keys.
+        let fact = ExtractedFact {
+            participants: Some("p".into()), temporal: Some("t".into()), location: Some("l".into()),
+            context: Some("c".into()), causation: Some("ca".into()), outcome: Some("o".into()),
+            method: Some("m".into()), relations: Some("r".into()), sentiment: Some("s".into()),
+            stance: Some("st".into()), ..Default::default()
+        };
+        let ser = serde_json::to_value(&fact).unwrap();
+        let mut ser_keys: Vec<&str> = ser.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        let mut req_sorted = required.clone();
+        ser_keys.sort(); req_sorted.sort();
+        assert_eq!(ser_keys, req_sorted);
+        assert_eq!(item["additionalProperties"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn schema_shaped_response_with_empty_dimensions_parses_to_none() {
+        // The schema requires every dimension as a plain string; "" must round-trip
+        // to None exactly as a missing field did before.
+        let response = r#"{"memories": [{"core_fact": "x", "participants": "", "temporal": "  ", "location": "", "context": "", "causation": "", "outcome": "", "method": "", "relations": "", "sentiment": "", "stance": "", "importance": 0.5, "tags": [], "confidence": "likely", "valence": 0.0, "domain": "general"}]}"#;
+        let facts = parse_extraction_response(response).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].participants.is_none());
+        assert!(facts[0].temporal.is_none());
+    }
+
+    #[test]
+    fn default_config_is_structured_with_room_for_multiple_facts() {
+        let cfg = AnthropicExtractorConfig::default();
+        assert!(cfg.structured_output);
+        assert!(cfg.max_tokens >= 4096, "1024 truncated multi-fact Chinese extractions");
+    }
+
+    #[test]
     fn test_parse_new_dimensional_format() {
         let response = r#"{"memories": [{"core_fact": "User prefers tea over coffee", "stance": "prefers tea", "importance": 0.6, "tags": ["preference"], "confidence": "confident", "valence": 0.1, "domain": "general"}]}"#;
         let facts = parse_extraction_response(response).unwrap();
@@ -1342,7 +1482,7 @@ Hope this helps!"#;
         let response = r#"{"memories": [
             {"core_fact": "Fact 1", "importance": 0.3, "tags": [], "confidence": "confident", "valence": 0.0, "domain": "general"},
             {"core_fact": "Fact 2", "temporal": "yesterday", "importance": 0.7, "tags": [], "confidence": "likely", "valence": 0.0, "domain": "coding"},
-            {"core_fact": "Fact 3", "participants": "potato", "importance": 0.9, "tags": [], "confidence": "confident", "valence": 0.3, "domain": "communication"}
+            {"core_fact": "Fact 3", "participants": "alice", "importance": 0.9, "tags": [], "confidence": "confident", "valence": 0.3, "domain": "communication"}
         ]}"#;
         let facts = parse_extraction_response(response).unwrap();
         assert_eq!(facts.len(), 3);
@@ -1353,8 +1493,8 @@ Hope this helps!"#;
     #[test]
     fn test_parse_all_dimensions() {
         let response = r#"{"memories": [{
-            "core_fact": "potato rewrote in Rust",
-            "participants": "potato",
+            "core_fact": "alice rewrote in Rust",
+            "participants": "alice",
             "temporal": "yesterday",
             "location": "home office",
             "context": "Python was too slow",
@@ -1373,8 +1513,8 @@ Hope this helps!"#;
         let facts = parse_extraction_response(response).unwrap();
         assert_eq!(facts.len(), 1);
         let f = &facts[0];
-        assert_eq!(f.core_fact, "potato rewrote in Rust");
-        assert_eq!(f.participants.as_deref(), Some("potato"));
+        assert_eq!(f.core_fact, "alice rewrote in Rust");
+        assert_eq!(f.participants.as_deref(), Some("alice"));
         assert_eq!(f.temporal.as_deref(), Some("yesterday"));
         assert_eq!(f.location.as_deref(), Some("home office"));
         assert_eq!(f.context.as_deref(), Some("Python was too slow"));
@@ -1397,6 +1537,20 @@ Hope this helps!"#;
         assert!(EXTRACTION_PROMPT.contains("SAME LANGUAGE"));
         assert!(EXTRACTION_PROMPT.contains("importance"));
         assert!(EXTRACTION_PROMPT.contains("dimensional"));
+    }
+
+    /// ISS-238 AC-1: the enumeration-completeness contract must be present in
+    /// the extraction prompt. Guards against the co-listed-member
+    /// summarization defect ("Overwatch and Apex Legends" → "Fortnite and
+    /// other games") ever silently regressing out of the prompt.
+    #[test]
+    fn test_extraction_prompt_enumeration_completeness_rule() {
+        assert!(EXTRACTION_PROMPT.contains("ENUMERATION COMPLETENESS"));
+        assert!(EXTRACTION_PROMPT.contains("EVERY listed item"));
+        // The rule must explicitly forbid the observed failure form.
+        assert!(EXTRACTION_PROMPT.contains("and other games"));
+        // And must offer the per-item split escape hatch instead of truncation.
+        assert!(EXTRACTION_PROMPT.contains("one memory per item"));
     }
 
     #[test]
@@ -1509,6 +1663,102 @@ Hope this helps!"#;
             )
             .unwrap();
         println!("Extracted facts: {:?}", facts);
+    }
+
+    // ----------------------------------------------------------------------
+    // ISS-238 AC-1 live fixtures — enumeration-completeness verification.
+    //
+    // Three REAL enumeration turns from LoCoMo conv-47/conv-43 raw episodes
+    // (the exact turns where the pre-fix extractor dropped members, verified
+    // in the ISS-235 re-analysis). Every co-listed member must appear
+    // verbatim in ≥1 extracted memory (core_fact or any dimensional field).
+    //
+    // Requires ANTHROPIC_API_KEY (or ANTHROPIC_OAUTH_TOKEN) — run with:
+    //   cargo test iss238 -- --ignored --nocapture
+    // ----------------------------------------------------------------------
+
+    fn live_extractor() -> AnthropicExtractor {
+        if let Ok(tok) = std::env::var("ANTHROPIC_OAUTH_TOKEN") {
+            AnthropicExtractor::new(&tok, true)
+        } else {
+            let key = std::env::var("ANTHROPIC_API_KEY")
+                .expect("ANTHROPIC_API_KEY or ANTHROPIC_OAUTH_TOKEN not set");
+            AnthropicExtractor::new(&key, false)
+        }
+    }
+
+    /// Assert every member appears (case-insensitive) somewhere in the
+    /// extracted facts — core_fact plus all dimensional fields.
+    fn assert_members_present(facts: &[ExtractedFact], members: &[&str], fixture: &str) {
+        let blob = facts
+            .iter()
+            .map(|f| {
+                let mut s = f.core_fact.clone();
+                for d in [&f.participants, &f.temporal, &f.location, &f.context] {
+                    if let Some(v) = d {
+                        s.push(' ');
+                        s.push_str(v);
+                    }
+                }
+                s
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+            .to_lowercase();
+        let missing: Vec<&&str> = members
+            .iter()
+            .filter(|m| !blob.contains(&m.to_lowercase()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "ISS-238 [{fixture}]: enumeration members dropped by extractor: {missing:?}\nExtracted: {blob}"
+        );
+    }
+
+    #[test]
+    #[ignore] // Requires Anthropic API key — live LLM extraction
+    fn test_iss238_enumeration_gaming_tournament() {
+        // conv-47 2022-10-31T00:37 — pre-fix extraction collapsed this to
+        // "played Fortnite and other games", losing Overwatch + Apex Legends.
+        let facts = live_extractor()
+            .extract(
+                "John: Thanks! We all pulled together for a great cause. My gaming pals and I also played Overwatch and Apex Legends. Everyone had a blast raising money for the kids' hospital. The atmosphere was awesome and everyone was so competitive. In the end, we raised a good amount. Feels good to use our love of gaming for good!",
+                None,
+            )
+            .unwrap();
+        assert_members_present(&facts, &["Overwatch", "Apex Legends"], "gaming-tournament");
+    }
+
+    #[test]
+    #[ignore] // Requires Anthropic API key — live LLM extraction
+    fn test_iss238_enumeration_book_recommendations() {
+        // conv-47 2022-06-16T17:07 — pre-fix extraction kept the two
+        // "favorites" and dropped the conditionally-recommended Expanse.
+        let facts = live_extractor()
+            .extract(
+                "John: Definitely! Two of my favorites are \"The Stormlight Archive\" and \"Kingkiller Chronicle\". If SF is your thing, check out \"The Expanse\" series. It's epic!",
+                None,
+            )
+            .unwrap();
+        assert_members_present(
+            &facts,
+            &["Stormlight Archive", "Kingkiller Chronicle", "Expanse"],
+            "book-recommendations",
+        );
+    }
+
+    #[test]
+    #[ignore] // Requires Anthropic API key — live LLM extraction
+    fn test_iss238_enumeration_brand_considerations() {
+        // conv-43 2023-06-15T17:08 — two co-listed brands under active
+        // consideration (a decision-relevant enumeration).
+        let facts = live_extractor()
+            .extract(
+                "John: Thanks! I'm really excited about this new journey! I'm currently considering sports brands like Nike and Under Armour. It would be great to collaborate with brands that are related to sports. However, I'm also open to exploring other brands that align with my values.",
+                None,
+            )
+            .unwrap();
+        assert_members_present(&facts, &["Nike", "Under Armour"], "brand-considerations");
     }
 
     // ----------------------------------------------------------------------

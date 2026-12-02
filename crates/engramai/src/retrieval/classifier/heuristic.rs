@@ -311,6 +311,45 @@ const AFFECT_SEEDS: &[&str] = &[
     "guilt",
 ];
 
+/// ISS-182 Lever E(a) — negative-valence affect keywords (subset of
+/// `AFFECT_SEEDS`). Used to infer the SIGN of a query's emotional intent so
+/// the retrieval layer can synthesize a signed self-state fingerprint when
+/// none is pinned and the hub is cold.
+const AFFECT_NEG: &[&str] = &[
+    "anxious", "anxiety", "worried", "worry", "sad", "sadness", "stressed",
+    "stress", "ashamed", "shame", "angry", "anger", "frustrated",
+    "frustration", "afraid", "fear", "scared", "lonely", "loneliness",
+    "depressed", "depression", "hopeless", "guilty", "guilt", "disappointed",
+    "letdown", "upset",
+];
+
+/// ISS-182 Lever E(a) — positive-valence affect keywords (subset).
+const AFFECT_POS: &[&str] = &[
+    "happy", "happiness", "excited", "excitement", "proud", "pride", "calm",
+    "content", "joy", "joyful", "hopeful", "grateful", "gratitude", "glad",
+    "delight", "delighted", "loved", "supported", "good",
+];
+
+/// ISS-182 Lever E(a) — infer the sign of a query's emotional intent from
+/// its keywords. Returns `Some(+1)` / `Some(-1)` when one polarity clearly
+/// dominates, `None` when the query carries no (or perfectly balanced)
+/// affect words. Case-insensitive substring scan (cheap, deterministic).
+pub fn infer_query_valence_sign(query: &str) -> Option<i8> {
+    let q = query.to_lowercase();
+    let count = |set: &[&str]| set.iter().filter(|w| q.contains(*w)).count();
+    let neg = count(AFFECT_NEG);
+    let pos = count(AFFECT_POS);
+    if neg == 0 && pos == 0 {
+        None
+    } else if neg > pos {
+        Some(-1)
+    } else if pos > neg {
+        Some(1)
+    } else {
+        None // balanced → no clear direction
+    }
+}
+
 /// Compiled affect-keyword regex (lazy, one-time, alternation of seeds with
 /// word boundaries).
 fn affective_regex() -> &'static Regex {
@@ -596,5 +635,24 @@ mod tests {
     fn tokenize_preserves_internal_punctuation() {
         let toks = tokenize("status of ISS-021 and v0.3?");
         assert_eq!(toks, vec!["status", "of", "iss-021", "and", "v0.3"]);
+    }
+
+    #[test]
+    fn infer_valence_sign_negative() {
+        assert_eq!(infer_query_valence_sign("what made me feel frustrated"), Some(-1));
+        assert_eq!(infer_query_valence_sign("when was I anxious and worried"), Some(-1));
+    }
+
+    #[test]
+    fn infer_valence_sign_positive() {
+        assert_eq!(infer_query_valence_sign("things that made me happy"), Some(1));
+        assert_eq!(infer_query_valence_sign("moments I felt proud and grateful"), Some(1));
+    }
+
+    #[test]
+    fn infer_valence_sign_none_when_neutral_or_balanced() {
+        assert_eq!(infer_query_valence_sign("what is the meeting time"), None);
+        // balanced → no clear direction
+        assert_eq!(infer_query_valence_sign("was I happy or sad about it"), None);
     }
 }

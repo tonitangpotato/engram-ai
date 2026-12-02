@@ -93,7 +93,7 @@ fn store_raw_without_extractor_uses_minimal_dimensions() {
     };
 
     let out = mem
-        .store_raw("potato likes cake", meta)
+        .store_raw("alice likes cake", meta)
         .expect("store_raw ok");
 
     match out {

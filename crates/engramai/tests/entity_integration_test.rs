@@ -28,7 +28,7 @@ fn setup_memory() -> (Memory, tempfile::TempDir) {
             "gid-core".into(),
             "rustclaw".into(),
         ],
-        known_people: vec!["potato".into()],
+        known_people: vec!["alice".into()],
         known_technologies: vec!["sqlite".into(), "python".into()],
         enabled: true,
         recall_weight: 0.15,
@@ -357,7 +357,7 @@ fn test_entity_config_disabled() {
     let mut config = MemoryConfig::default();
     config.entity_config = EntityConfig {
         known_projects: vec!["ironclaw".into()],
-        known_people: vec!["potato".into()],
+        known_people: vec!["alice".into()],
         known_technologies: vec!["python".into()],
         enabled: false,
         recall_weight: 0.15,
@@ -365,7 +365,7 @@ fn test_entity_config_disabled() {
     let mut mem = Memory::new(db_path.to_str().unwrap(), Some(config)).unwrap();
 
     mem.add(
-        "Working on ironclaw with potato using python",
+        "Working on ironclaw with alice using python",
         MemoryType::Factual,
         Some(0.7),
         None,
@@ -508,7 +508,7 @@ fn test_entity_stats() {
     .unwrap();
 
     mem.add(
-        "potato built engramai",
+        "alice built engramai",
         MemoryType::Factual,
         Some(0.8),
         None,
@@ -519,7 +519,7 @@ fn test_entity_stats() {
     let (entity_count, relation_count, link_count) = mem.entity_stats().unwrap();
 
     // "ironclaw", "sqlite" from first memory
-    // "potato", "engramai" from second memory
+    // "alice", "engramai" from second memory
     // Entities: at least 4 unique
     assert!(
         entity_count >= 4,
@@ -527,7 +527,7 @@ fn test_entity_stats() {
         entity_count
     );
 
-    // Relations: at least 1 co-occurrence per memory (ironclaw↔sqlite, potato↔engramai)
+    // Relations: at least 1 co-occurrence per memory (ironclaw↔sqlite, alice↔engramai)
     assert!(
         relation_count >= 2,
         "should have at least 2 co-occurrence relations; got {}",
@@ -608,7 +608,7 @@ fn test_list_entities_filter_by_type() {
     let (mut mem, _dir) = setup_memory();
 
     mem.add(
-        "potato uses python to build rustclaw with sqlite",
+        "alice uses python to build rustclaw with sqlite",
         MemoryType::Factual,
         Some(0.7),
         None,

@@ -32,7 +32,7 @@ fn sample_record(id: &str) -> MemoryRecord {
     let occurred = Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap();
     MemoryRecord {
         id: id.into(),
-        content: "potato likes pickles and ferments cabbage every winter".into(),
+        content: "alice likes pickles and ferments cabbage every winter".into(),
         memory_type: MemoryType::Factual,
         layer: MemoryLayer::Core,
         created_at: created,
@@ -2337,4 +2337,84 @@ fn iss116_merge_hebbian_links_rejects_self_merge() {
         )
         .unwrap();
     assert!((strength - 0.6).abs() < 1e-9, "legacy strength preserved");
+}
+
+// ── ISS-241: tracking-row TTL ────────────────────────────────────────────
+
+/// strength=0 tracking rows older than the 30-day TTL are expired by the
+/// decay pass; fresh tracking rows and formed (strength>0) links survive.
+/// Pre-fix, zero-strength rows were IMMORTAL (decay touches strength>0
+/// only) — 78% of the production table was un-formed tracking noise.
+#[test]
+fn iss241_decay_expires_stale_tracking_rows() {
+    let dir = tempdir().unwrap();
+    let mut storage = Storage::new(dir.path().join("iss241.db").to_str().unwrap()).unwrap();
+    let (a, b) = seed_two_memories(&mut storage);
+    let mut rec_c = sample_record("iss241-c");
+    rec_c.content = "gamma memory about radishes".into();
+    storage.add(&rec_c, "default").unwrap();
+    let c = rec_c.id.clone();
+
+    let now = chrono::Utc::now().timestamp() as f64;
+
+    // STALE tracking row (strength=0, 40 days old) — must expire.
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO hebbian_links (source_id, target_id, strength, coactivation_count, created_at) \
+             VALUES (?1, ?2, 0.0, 1, ?3)",
+            params![a, b, now - 40.0 * 86_400.0],
+        )
+        .unwrap();
+    // FRESH tracking row (strength=0, 1 day old) — must survive.
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO hebbian_links (source_id, target_id, strength, coactivation_count, created_at) \
+             VALUES (?1, ?2, 0.0, 2, ?3)",
+            params![a, c, now - 86_400.0],
+        )
+        .unwrap();
+    // FORMED link (strength>0, ancient) — decays but is NOT expired by TTL.
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO hebbian_links (source_id, target_id, strength, coactivation_count, created_at) \
+             VALUES (?1, ?2, 0.9, 5, ?3)",
+            params![b, c, now - 200.0 * 86_400.0],
+        )
+        .unwrap();
+
+    let removed = storage.decay_hebbian_links(0.95).unwrap();
+    assert!(removed >= 1, "at least the stale tracking row is removed");
+
+    fn count_for(storage: &Storage, x: &str, y: &str) -> i64 {
+        storage
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM hebbian_links \
+                 WHERE (source_id=?1 AND target_id=?2) OR (source_id=?2 AND target_id=?1)",
+                params![x, y],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+    assert_eq!(count_for(&storage, &a, &b), 0, "stale tracking row expired");
+    assert_eq!(count_for(&storage, &a, &c), 1, "fresh tracking row survives");
+    assert_eq!(count_for(&storage, &b, &c), 1, "formed link survives TTL (only decays)");
+
+    // Differential variant enforces the same TTL (it is what production
+    // consolidation actually calls).
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO hebbian_links (source_id, target_id, strength, coactivation_count, created_at) \
+             VALUES (?1, ?2, 0.0, 1, ?3)",
+            params![a, b, now - 40.0 * 86_400.0],
+        )
+        .unwrap();
+    storage
+        .decay_hebbian_links_differential(0.95, 0.97, 0.90)
+        .unwrap();
+    assert_eq!(count_for(&storage, &a, &b), 0, "differential decay also expires stale tracking rows");
 }

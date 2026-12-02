@@ -4,7 +4,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/engramai.svg)](https://crates.io/crates/engramai)
 [![docs.rs](https://docs.rs/engramai/badge.svg)](https://docs.rs/engramai)
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 
 **[中文](README-zh.md) | English**
 
@@ -101,20 +101,39 @@ Engram isn't "inspired by" neuroscience — it implements specific, published mo
 ## Quick Start
 
 ```rust
-use engramai::{Memory, MemoryType};
+use engramai::Memory;
 
-// 1. Create memory (just a file path — no services needed)
-let mut mem = Memory::new("./agent.db", None)?;
+// One line — no services, no config. Just a file.
+let mut mem = Memory::open("./agent.db")?;
 
-// 2. Store
-mem.add("Rust 1.75 introduced async fn in traits",
-        MemoryType::Factual, Some(0.8), None, None)?;
-
-// 3. Recall (hybrid: FTS + vector + ACT-R activation)
-let results = mem.recall("async traits in Rust", 5, None, None)?;
+// Jot things down (type + importance inferred) and search — zero friction.
+mem.note("Rust 1.75 introduced async fn in traits")?;
+for line in mem.search("async traits")? { println!("{line}"); }
 ```
 
-That's it. No Docker, no Redis, no API keys. Just a `.db` file.
+**Automatic memory** — the thing that makes engram different:
+
+```rust
+// `auto` probes for a local Ollama and wires smart extraction.
+// No Ollama? It still works — the exchange is stored verbatim.
+let mut mem = Memory::auto("./agent.db")?;
+
+mem.remember("What DB should we use?",
+             "PostgreSQL — non-negotiable for the team.")?;   // auto-extracts facts
+
+mem.synthesize()?;                     // cluster memories → surface patterns
+for insight in mem.insights()? {
+    println!("💡 {insight}");          // "The team strongly prefers PostgreSQL"
+}
+```
+
+That's it. No Docker, no Redis, no API keys. Just a `.db` file — and, for smart
+extraction + insights, a local [Ollama](https://ollama.com) (optional; engram
+degrades gracefully without it).
+
+Runnable: [`examples/ergonomic_start.rs`](crates/engramai/examples/ergonomic_start.rs)
+· [`auto_memory.rs`](crates/engramai/examples/auto_memory.rs)
+· [`insight_loop.rs`](crates/engramai/examples/insight_loop.rs)
 
 <details>
 <summary>📚 More examples — LLM extraction, emotional bus, synthesis engine</summary>
@@ -318,7 +337,7 @@ For the design details, see the [v0.4 substrate design doc](https://github.com/t
 
 ### Cognitive feature coverage matrix
 
-The substrate ships ~18 cognitive subsystems (memory, ACT-R, Ebbinghaus, Hebbian/STDP, dual-trace consolidation, emotional bus, interoceptive hub, synthesis, dimensions, bitemporal, metacognition, …). Not all are equally load-bearing at the system level. A living audit — which features are production-active vs wired-but-inert vs falsified-and-default-off — is maintained at [ISS-181](.gid/issues/ISS-181/issue.md). README marketing claims must reference bucket A (production-active) only.
+The substrate ships ~18 cognitive subsystems (memory, ACT-R, Ebbinghaus, Hebbian/STDP, dual-trace consolidation, emotional bus, interoceptive hub, synthesis, dimensions, bitemporal, metacognition, …). Not all are equally load-bearing at the system level. A living audit — which features are production-active vs wired-but-inert vs falsified-and-default-off — is maintained in the dev tracker (ISS-181). README marketing claims must reference bucket A (production-active) only.
 
 ---
 
@@ -329,7 +348,7 @@ The substrate ships ~18 cognitive subsystems (memory, ACT-R, Ebbinghaus, Hebbian
 | `Factual` | Facts, knowledge | "Rust 1.75 introduced async fn in traits" |
 | `Episodic` | Events, experiences | "Deployed v2.0 at 3am, broke prod" |
 | `Procedural` | How-to, processes | "To deploy: cargo build --release, scp, restart" |
-| `Relational` | People, connections | "potato prefers Rust over Python for systems" |
+| `Relational` | People, connections | "alice prefers Rust over Python for systems" |
 | `Emotional` | Feelings, reactions | "Frustrated by the third CI failure today" |
 | `Opinion` | Preferences, views | "GraphQL is overengineered for most use cases" |
 | `Causal` | Cause → effect | "Skipping tests → prod outage last Tuesday" |
@@ -480,16 +499,20 @@ src/
 
 ## License
 
-AGPL-3.0-or-later. See [LICENSE](LICENSE) for details.
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Releases up to engramai 0.2.3 were AGPL-3.0-or-later.
 
 ## Citation
 
 ```bibtex
 @software{engramai,
   title  = {Engram: A Cognitive Substrate for AI Agents},
-  author = {Toni Tang},
+  author = {tonitangpotato},
   year   = {2026},
   url    = {https://github.com/tonitangpotato/engram-ai},
   note   = {Rust. ACT-R, Hebbian learning, Ebbinghaus forgetting, cognitive synthesis.}
 }
 ```
+
+## Contact
+
+Questions, team setups, custom work: tonitangpotato@gmail.com · GitHub [@tonitangpotato](https://github.com/tonitangpotato)

@@ -13,7 +13,7 @@
 //!
 //! ISS-175 use case: Factual queries surface 150-263 candidates
 //! and we need to know where the gold answer sits in that pool —
-//! top-K dumps (engram-bench `ENGRAM_BENCH_DUMP_CANDIDATES=1`)
+//! top-K dumps (benchmark harness `ENGRAM_BENCH_DUMP_CANDIDATES=1`)
 //! cannot see rank 50+.
 //!
 //! ISS-187 use case: ISS-186 settled that the bi-encoder finds
@@ -368,7 +368,7 @@ fn project_row<'a>(
 }
 
 /// UTF-8-safe char-bounded truncation. Mirrors
-/// `engram-bench::drivers::locomo::truncate_chars` but kept local to
+/// the benchmark harness's `truncate_chars` but kept local to
 /// avoid a cross-crate dep for diagnostic-only code.
 fn truncate_chars(s: &str, max: usize) -> String {
     let mut end = s.len();
@@ -460,6 +460,8 @@ mod tests {
             actr_score: None,
             affect_similarity: None,
             ppr_score: None,
+            dimension_affinity: None,
+            reliability_score: None,
         };
         let c = mem("mem-1", 0.81, sub);
         let row = project_row("q40", "factual", 1, &c);

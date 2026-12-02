@@ -35,11 +35,9 @@ fn main() {
     println!("DB: {db_path}");
     println!("Query: {QUERY:?}\n");
 
-    let mut conn = rusqlite::Connection::open_with_flags(
-        &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .expect("open DB read-only");
+    let mut conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open DB read-only");
 
     let store: SqliteGraphStore<'_> = SqliteGraphStore::new(&mut conn)
         .with_namespace("default")
@@ -69,13 +67,9 @@ fn main() {
         );
     }
 
-    println!(
-        "\nCaroline present in resolver output: {caroline_found}"
-    );
+    println!("\nCaroline present in resolver output: {caroline_found}");
     if caroline_found {
-        println!(
-            "=> resolver DOES produce Caroline; bug is RANK/TRUNCATION (max_anchors=5)."
-        );
+        println!("=> resolver DOES produce Caroline; bug is RANK/TRUNCATION (max_anchors=5).");
     } else {
         println!(
             "=> resolver does NOT produce Caroline; bug is MENTION-EXTRACTION or SEARCH_CANDIDATES."

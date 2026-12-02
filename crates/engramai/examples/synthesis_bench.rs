@@ -4,7 +4,7 @@ use std::time::Instant;
 fn main() {
     let db_path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "/Users/potato/rustclaw/engram-memory.db".to_string());
+        .unwrap_or_else(|| "~/rustclaw/engram-memory.db".to_string());
 
     println!("=== Synthesis Cluster Discovery Benchmark ===");
     println!("DB: {}", db_path);

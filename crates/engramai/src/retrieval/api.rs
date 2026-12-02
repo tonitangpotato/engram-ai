@@ -191,6 +191,12 @@ pub struct GraphQuery {
     /// and reproducibility records that pin the exact λ used. Normal
     /// callers should leave this `None`.
     pub mmr_lambda_override: Option<f32>,
+    /// ISS-245 — per-query override for the separation decider (Stage
+    /// C.5b). `None` (default) falls back to `MemoryConfig.separation_enabled`
+    /// (which itself defaults OFF). `Some(true/false)` forces on/off for
+    /// this query — the same-DB A/B knob the bench uses to measure the
+    /// point-query sibling-demotion lift without re-ingesting.
+    pub separation_override: Option<bool>,
 
     /// ISS-152 — per-query override for the Associative plan's
     /// `k_seed` (the number of seed memories the seed-recall step
@@ -352,6 +358,18 @@ pub struct GraphQuery {
     /// Intended consumers: bench drivers running ISS-221 A/B sweeps
     /// on conv-26/conv-44. Normal callers should leave this `None`.
     pub ppr_weight_override: Option<f64>,
+    /// ISS-183 — per-query override for the dimension routing weight. `None`
+    /// falls back to `FusionConfig::dimension_weight` (0.0). The same-DB A/B
+    /// knob for the dimension eval (design §A.2.2).
+    pub dimension_weight_override: Option<f64>,
+    /// ISS-185 — per-query override for the reliability weight. `None` →
+    /// `FusionConfig::reliability_weight` (0.0). Same-DB A/B knob.
+    pub reliability_weight_override: Option<f64>,
+    /// ISS-182 Lever E(a) — when `true` and no self-state is pinned/live,
+    /// infer a signed self-state fingerprint from the query's emotional
+    /// keywords (so affect-congruent recall auto-triggers without a manual
+    /// override or a warm hub). Default `false` = byte-identical.
+    pub infer_self_state: bool,
 
     /// ISS-221 B2 — post-cross-encoder PPR blend toggle.
     ///
@@ -368,6 +386,36 @@ pub struct GraphQuery {
     /// Intended consumers: bench drivers running ISS-221 B2 A/B
     /// sweeps on conv-26/conv-44. Normal callers leave this `None`.
     pub ppr_ce_blend_override: Option<bool>,
+
+    /// ISS-230 — per-query override for the Factual-plan vector-seed
+    /// augmentation.
+    ///
+    /// The Factual plan seeds candidates purely by graph traversal
+    /// (resolve query → anchor entities → 1-hop edges → memories on
+    /// those edges). A gold memory the bi-encoder recalls perfectly is
+    /// therefore **structurally unreachable** if its entity is not
+    /// graph-connected to the query anchor — the dominant conv-26
+    /// recall floor (ISS-225/ISS-202 resurfacing at query level).
+    ///
+    /// When `Some(true)`, the orchestrator's primary `PlanKind::Factual`
+    /// dispatch unions the bi-encoder vector top-N
+    /// (`ENGRAM_FACTUAL_VECTOR_SEED_N`, default 50) into the factual
+    /// candidate pool **before** `factual_to_scored`. Vector-only
+    /// candidates enter with an empty `seen_via` set (graph_score = 0)
+    /// so the graph axis says nothing about them, while
+    /// `factual_to_scored` computes their real `vector_score` from the
+    /// query embedding. Dedup keeps graph-provenance rows on collision
+    /// (a memory reached by BOTH channels keeps its `seen_via`).
+    ///
+    /// When `None` (default) or `Some(false)`, the augmentation is a
+    /// no-op and the factual candidate pool is byte-identical to the
+    /// pre-ISS-230 behaviour. Default-off until the conv-26 / conv-44
+    /// A/B clears (ISS-230 AC-3..6), mirroring the ISS-139 MMR and
+    /// ISS-205 reservation default-off discipline.
+    ///
+    /// Intended consumers: bench drivers running ISS-230 A/B sweeps on
+    /// conv-26/conv-44. Normal callers should leave this `None`.
+    pub factual_vector_seed_override: Option<bool>,
 }
 
 impl std::fmt::Debug for GraphQuery {
@@ -387,6 +435,7 @@ impl std::fmt::Debug for GraphQuery {
             .field("self_state_override", &self.self_state_override)
             .field("namespace", &self.namespace)
             .field("mmr_lambda_override", &self.mmr_lambda_override)
+            .field("separation_override", &self.separation_override)
             .field("k_seed_override", &self.k_seed_override)
             .field("bm25_pool_override", &self.bm25_pool_override)
             .field(
@@ -409,7 +458,14 @@ impl std::fmt::Debug for GraphQuery {
                 &self.populate_embeddings_for_diversity_override,
             )
             .field("ppr_weight_override", &self.ppr_weight_override)
+            .field("dimension_weight_override", &self.dimension_weight_override)
+            .field("reliability_weight_override", &self.reliability_weight_override)
+            .field("infer_self_state", &self.infer_self_state)
             .field("ppr_ce_blend_override", &self.ppr_ce_blend_override)
+            .field(
+                "factual_vector_seed_override",
+                &self.factual_vector_seed_override,
+            )
             .finish()
     }
 }
@@ -432,6 +488,7 @@ impl GraphQuery {
             self_state_override: None,
             namespace: None,
             mmr_lambda_override: None,
+            separation_override: None,
             k_seed_override: None,
             bm25_pool_override: None,
             temporal_reservation_override: None,
@@ -440,7 +497,11 @@ impl GraphQuery {
             factual_reweight_override: None,
             populate_embeddings_for_diversity_override: None,
             ppr_weight_override: None,
+            dimension_weight_override: None,
+            reliability_weight_override: None,
+            infer_self_state: false,
             ppr_ce_blend_override: None,
+            factual_vector_seed_override: None,
         }
     }
 
@@ -505,6 +566,15 @@ impl GraphQuery {
     /// `None` to fall back to `FusionConfig::locked().mmr_lambda`.
     pub fn with_mmr_lambda(mut self, lambda: Option<f32>) -> Self {
         self.mmr_lambda_override = lambda;
+        self
+    }
+
+    /// ISS-245 — builder: override the separation decider for this query.
+    /// `Some(true)` forces the Stage C.5b sibling-demotion on, `Some(false)`
+    /// forces it off, `None` defers to `MemoryConfig.separation_enabled`.
+    /// The same-DB A/B knob for the ISS-245 bench.
+    pub fn with_separation(mut self, enabled: Option<bool>) -> Self {
+        self.separation_override = enabled;
         self
     }
 
@@ -603,6 +673,25 @@ impl GraphQuery {
         self
     }
 
+    /// ISS-183 — builder: per-query override for the dimension routing
+    /// weight. `None` falls back to `FusionConfig::dimension_weight` (0.0).
+    pub fn with_dimension_weight(mut self, weight: Option<f64>) -> Self {
+        self.dimension_weight_override = weight;
+        self
+    }
+
+    /// ISS-185 — builder: per-query override for the reliability weight.
+    pub fn with_reliability_weight(mut self, weight: Option<f64>) -> Self {
+        self.reliability_weight_override = weight;
+        self
+    }
+
+    /// ISS-182 Lever E(a) — builder: enable query-inferred self-state.
+    pub fn with_infer_self_state(mut self, enabled: bool) -> Self {
+        self.infer_self_state = enabled;
+        self
+    }
+
     /// Builder: toggle the post-cross-encoder PPR blend (ISS-221 B2).
     ///
     /// See [`GraphQuery::ppr_ce_blend_override`] for semantics. Pass
@@ -610,6 +699,17 @@ impl GraphQuery {
     /// pipeline).
     pub fn with_ppr_ce_blend(mut self, enabled: Option<bool>) -> Self {
         self.ppr_ce_blend_override = enabled;
+        self
+    }
+
+    /// Builder: toggle the Factual-plan vector-seed augmentation
+    /// (ISS-230).
+    ///
+    /// See [`GraphQuery::factual_vector_seed_override`] for semantics.
+    /// Pass `None` (or `Some(false)`) to keep the factual candidate
+    /// pool byte-identical (graph-seed only).
+    pub fn with_factual_vector_seed(mut self, enabled: Option<bool>) -> Self {
+        self.factual_vector_seed_override = enabled;
         self
     }
 }
@@ -641,6 +741,15 @@ pub struct SubScores {
     /// the memory is absent from the unified graph — renormalization in
     /// `combine()` means absence is never a penalty.
     pub ppr_score: Option<f64>,
+    /// ISS-183 — dimension/memory-type routing affinity in `[0, 1]`. `Some`
+    /// when a plan emits it (memory_type ∈ the query's expected set → 1.0,
+    /// else 0.0 in the v1 binary form); `None` on plans that don't (the
+    /// `dimension` weight is 0.0 there anyway → renormalization ignores it).
+    pub dimension_affinity: Option<f64>,
+    /// ISS-185 — per-memory source-reliability score in `[0, 1]` (from
+    /// `confidence::content_reliability`). `Some` when the reliability
+    /// channel is on; `None` otherwise (weight 0.0 → renormalization ignores).
+    pub reliability_score: Option<f64>,
 }
 
 /// Heterogeneous result row — design §6.2.
@@ -726,6 +835,11 @@ pub struct GraphQueryResponse {
     /// Filled iff `query.explain == true`. Owned by
     /// `task:retr-impl-explain-trace`.
     pub trace: Option<PlanTrace>,
+    /// ISS-185 Phase 3 — response-level metacognitive aggregate derived from
+    /// the results' confidence. `Some` when `results` is non-empty. Additive
+    /// field: does not affect `results` / ordering (locked envelope
+    /// byte-identical).
+    pub metacog: Option<crate::confidence::MetacogSignal>,
 }
 
 // ---------------------------------------------------------------------------
@@ -845,6 +959,7 @@ impl Memory {
                         reason: "namespace_not_found".to_string(),
                     },
                     trace: None,
+                    metacog: None,
                 });
             }
         }
@@ -878,9 +993,19 @@ impl Memory {
         // (None → use `FusionConfig::locked().mmr_lambda`).
         let query_text = query.text.clone();
         let mmr_lambda_override = query.mmr_lambda_override;
+        // ISS-245 — resolve separation on/off: per-query override wins,
+        // else the MemoryConfig default (OFF). Captured before dispatch
+        // consumes `query`.
+        let separation_enabled = query
+            .separation_override
+            .unwrap_or(self.separation_enabled());
+        let separation_theta_days = self.separation_theta_days();
         let cross_encoder_override = query.cross_encoder_override.clone();
         let factual_reweight_override = query.factual_reweight_override;
         let ppr_weight_override = query.ppr_weight_override;
+        let dimension_weight_override = query.dimension_weight_override;
+        let reliability_weight_override = query.reliability_weight_override;
+        let infer_self_state = query.infer_self_state;
         let ppr_ce_blend = query.ppr_ce_blend_override.unwrap_or(false);
         let populate_embeddings_for_diversity = query
             .populate_embeddings_for_diversity_override
@@ -914,6 +1039,30 @@ impl Memory {
         //      downgrades to associative routing per §6.2 instead of
         //      ranking against a synthetic neutral state.
         let self_state = self_state_override.or_else(|| self.current_self_state());
+        // ISS-182 Lever E(a): third fallback — infer a signed self-state
+        // from the query's emotional keywords when none is pinned and the
+        // hub is cold. Gated by `query.infer_self_state` (default off →
+        // this whole block is skipped, byte-identical). Lets affect-
+        // congruent recall auto-trigger for emotional queries without a
+        // manual override or a warm interoceptive hub.
+        let self_state = if self_state.is_none() && infer_self_state {
+            crate::retrieval::classifier::heuristic::infer_query_valence_sign(&query_text).map(
+                |sign| {
+                    crate::graph::affect::SomaticFingerprint([
+                        0.9 * sign as f32,
+                        0.5,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ])
+                },
+            )
+        } else {
+            self_state
+        };
 
         // Phase-3 (ISS-049): construct the real graph/storage-backed
         // adapters. The five `Null*` stubs from Phase 2 are gone; each
@@ -1006,6 +1155,14 @@ impl Memory {
         // the locked default (0.0 = channel inert, byte-identity).
         if let Some(w) = ppr_weight_override {
             cfg.ppr_weight = w;
+        }
+        // ISS-183 — dimension routing weight override (same pattern).
+        if let Some(w) = dimension_weight_override {
+            cfg.dimension_weight = w;
+        }
+        // ISS-185 — reliability weight override (same pattern).
+        if let Some(w) = reliability_weight_override {
+            cfg.reliability_weight = w;
         }
 
         // ISS-187 — Stage-B (pre-fusion) candidate-survival dump.
@@ -1104,8 +1261,7 @@ impl Memory {
                 } = item
                 {
                     if let Some(ppr) = sub_scores.ppr_score {
-                        *score = PPR_CE_BLEND_ALPHA * *score
-                            + (1.0 - PPR_CE_BLEND_ALPHA) * ppr;
+                        *score = PPR_CE_BLEND_ALPHA * *score + (1.0 - PPR_CE_BLEND_ALPHA) * ppr;
                         blended_any = true;
                     }
                 }
@@ -1147,6 +1303,38 @@ impl Memory {
             ranked = mmr.rerank(&query_text, &ranked)?;
         }
 
+        // Stage C.5b (ISS-245): optional separation reorder. Point-query
+        // sibling-instance demotion — runs after MMR, before top_k, so a
+        // demoted sibling can be pushed out of the final result set.
+        // Score-preserving permutation (same contract as MMR). Siblings are
+        // read from the persisted `distinct_instance_of` edges (design v2)
+        // filtered to time-far pairs (`day_gap > θ`) — NO query-time
+        // signature recomputation. OFF by default → byte-identical.
+        // Suppressed for list/enumeration queries by the lexical guard.
+        if separation_enabled {
+            let ids: Vec<String> = ranked
+                .iter()
+                .filter_map(|r| match r {
+                    ScoredResult::Memory { record, .. } => Some(record.id.clone()),
+                    ScoredResult::Topic { .. } => None,
+                })
+                .collect();
+            if ids.len() >= 2 {
+                if let Ok(siblings) = self
+                    .storage()
+                    .distinct_instance_pairs(&ids, Some(separation_theta_days))
+                {
+                    if !siblings.is_empty() {
+                        ranked = crate::retrieval::fusion::separate_point_query(
+                            &ranked,
+                            &query_text,
+                            &siblings,
+                        );
+                    }
+                }
+            }
+        }
+
         // Stage C.6 (ISS-211): reserved-first promotion for date-asking
         // factual queries.
         //
@@ -1184,11 +1372,15 @@ impl Memory {
         // Until that lands, `explain == true` queries get `trace = None`.
         let _ = explain; // explicit intent; trace is None until T14.
 
+        // ISS-185 Phase 3 — aggregate a metacognitive signal from the final
+        // ranked candidates' confidence. Additive; `results` untouched.
+        let metacog = metacog_from_ranked(&ranked);
         Ok(GraphQueryResponse {
             results: ranked,
             plan_used: intent,
             outcome,
             trace: None,
+            metacog,
         })
     }
 
@@ -1278,8 +1470,28 @@ impl Memory {
 /// `Topic` rows (Abstract plan; never present on the Factual route) and
 /// non-reserved memories keep their fusion order. Idempotent and stable: a
 /// pool with no reserved rows is returned unchanged.
-fn promote_reserved_first(ranked: &mut Vec<ScoredResult>) {
-    // Per-row sort key. Tuple ordering, all ascending:
+/// ISS-185 Phase 3 — build a metacog signal from a ranked candidate list.
+/// Confidence per Memory candidate is `confidence::confidence_score(record,
+/// None)` (same fn the recall path uses); Topics are skipped. `None` when
+/// there are no Memory candidates.
+fn metacog_from_ranked(ranked: &[ScoredResult]) -> Option<crate::confidence::MetacogSignal> {
+    let confidences: Vec<f64> = ranked
+        .iter()
+        .filter_map(|r| match r {
+            ScoredResult::Memory { record, .. } => {
+                Some(crate::confidence::confidence_score(record, None))
+            }
+            ScoredResult::Topic { .. } => None,
+        })
+        .collect();
+    if confidences.is_empty() {
+        None
+    } else {
+        Some(crate::confidence::aggregate_metacog(&confidences))
+    }
+}
+
+fn promote_reserved_first(ranked: &mut Vec<ScoredResult>) {    // Per-row sort key. Tuple ordering, all ascending:
     //   0. `!reserved`            — reserved (false) sorts before plain.
     //   1. `-relevance`           — within the reserved block, highest
     //                               query relevance (vector → bm25) first.
@@ -1335,6 +1547,24 @@ mod tests {
         assert!(!q.explain);
         // ISS-056: namespace defaults to None (→ "default" at runtime).
         assert!(q.namespace.is_none());
+    }
+
+    #[test]
+    fn graph_query_separation_override_defaults_none_and_builder_sets() {
+        let q = GraphQuery::new("hi");
+        assert!(q.separation_override.is_none());
+        assert_eq!(
+            GraphQuery::new("hi").with_separation(Some(true)).separation_override,
+            Some(true)
+        );
+        assert_eq!(
+            GraphQuery::new("hi").with_separation(Some(false)).separation_override,
+            Some(false)
+        );
+        assert_eq!(
+            GraphQuery::new("hi").with_separation(None).separation_override,
+            None
+        );
     }
 
     #[test]
@@ -1978,12 +2208,7 @@ mod tests {
         mk_scored_rel(id, score, reserved, SubScores::default())
     }
 
-    fn mk_scored_rel(
-        id: &str,
-        score: f64,
-        reserved: bool,
-        sub_scores: SubScores,
-    ) -> ScoredResult {
+    fn mk_scored_rel(id: &str, score: f64, reserved: bool, sub_scores: SubScores) -> ScoredResult {
         ScoredResult::Memory {
             record: MemoryRecord {
                 id: id.into(),

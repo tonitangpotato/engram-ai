@@ -121,17 +121,15 @@ fn wait_for_entities(graph_db: &std::path::Path, timeout: Duration) -> i64 {
 /// Post-fix: Factual finds the Alice/Bob entity, results are non-empty,
 /// outcome is `DowngradedFromHybrid`.
 ///
-/// **Currently `#[ignore]`'d — see ISS-086.** ISS-083 wiring is in
-/// place (DowngradedFromHybrid variant + metrics + dispatcher arm +
-/// fallback helper + doc test in `retrieval/api.rs`), but this
-/// integration repro reveals a separate, deeper bug: the fallback
-/// `plan.execute(...)` for Factual returns `Ok(_)` whose contents
-/// `factual_to_scored` flattens to an empty Vec — even though the
-/// sanity-check above (a *direct* Factual query for the same entity
-/// against the same substrate) returns non-empty results. Tracking
-/// in ISS-086. Re-enable once the fallback Factual path is fixed.
+/// **History:** this test was `#[ignore]`'d for ISS-086 (the fallback
+/// Factual `plan.execute(...)` flattened to an empty Vec even though a
+/// direct Factual query over the same substrate succeeded). Re-tested
+/// 2026-07-01: the repro passes. The gap closed as a side effect of the
+/// intervening factual-plan work (candidate root fixes: ISS-209
+/// canonical entity id unification, ISS-230 factual vector-seed —
+/// exact commit not bisected). Re-enabled; ISS-086 closed against this
+/// test as the regression guard.
 #[test]
-#[ignore = "reproducer for ISS-086: Hybrid→Factual fallback returns empty"]
 fn hybrid_downgrades_to_factual_when_subplans_empty() {
     let dir = tempdir().expect("tempdir");
     let mem_db = dir.path().join("iss083.db");

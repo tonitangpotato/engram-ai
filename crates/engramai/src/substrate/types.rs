@@ -614,7 +614,7 @@ mod tests {
             namespace: "default".into(),
             layer: Some(MemoryLayer::Working),
             memory_type: Some(MemoryType::Episodic),
-            content: "potato discovered KC degeneration".into(),
+            content: "alice discovered KC degeneration".into(),
             summary: "KC bug".into(),
             attributes: json!({"tags": ["bench", "kc"], "source": "telegram"}),
             embedding: None,
@@ -661,11 +661,11 @@ mod tests {
     fn node_typed_attributes_non_memory_kind_round_trips_unknown() {
         let mut n = sample_memory_node();
         n.node_kind = NodeKind::Entity;
-        n.attributes = json!({"canonical_name": "potato"});
+        n.attributes = json!({"canonical_name": "alice"});
         match n.typed_attributes() {
             NodeAttributes::Unknown { kind, attributes } => {
                 assert_eq!(kind, "entity");
-                assert_eq!(attributes, json!({"canonical_name": "potato"}));
+                assert_eq!(attributes, json!({"canonical_name": "alice"}));
             }
             _ => panic!("entity kind has no typed variant yet"),
         }

@@ -62,6 +62,27 @@ impl TypeWeights {
             .unwrap_or(MemoryType::Factual)
     }
 
+    /// Scale so the largest weight is 1.0 (ISS-253). All-zero / non-finite
+    /// weights → neutral default.
+    pub fn normalized(&self) -> Self {
+        let max = [self.factual, self.episodic, self.procedural, self.relational, self.emotional, self.opinion, self.causal]
+            .into_iter()
+            .filter(|v| v.is_finite())
+            .fold(0.0_f64, f64::max);
+        if max <= 0.0 {
+            return Self::default();
+        }
+        Self {
+            factual: self.factual / max,
+            episodic: self.episodic / max,
+            procedural: self.procedural / max,
+            relational: self.relational / max,
+            emotional: self.emotional / max,
+            opinion: self.opinion / max,
+            causal: self.causal / max,
+        }
+    }
+
     /// Deserialize from metadata JSON. Returns `Default` if missing or malformed.
     ///
     /// Dual-path (ISS-019 Step 7a) — priority order preserves the
@@ -179,7 +200,7 @@ mod tests {
         for &f in fields {
             match f {
                 "temporal" => fact.temporal = Some("yesterday".to_string()),
-                "participants" => fact.participants = Some("potato".to_string()),
+                "participants" => fact.participants = Some("alice".to_string()),
                 "causation" => fact.causation = Some("because X".to_string()),
                 "outcome" => fact.outcome = Some("resulted in Y".to_string()),
                 "method" => fact.method = Some("by doing Z".to_string()),
@@ -279,5 +300,31 @@ mod tests {
         let json = w.to_json();
         let w2: TypeWeights = serde_json::from_value(json).unwrap();
         assert_eq!(w, w2);
+    }
+}
+
+
+#[cfg(test)]
+mod iss253_normalized {
+    use super::*;
+
+    #[test]
+    fn neutral_query_gives_every_memory_the_same_multiplier() {
+        let hinted = TypeWeights { procedural: 2.0, ..TypeWeights::default() }.normalized();
+        let inferred = TypeWeights { factual: 0.5, episodic: 0.9, procedural: 0.1, relational: 0.1, emotional: 0.1, opinion: 0.1, causal: 0.1 }.normalized();
+        let max = |w: &TypeWeights| [w.factual, w.episodic, w.procedural, w.relational, w.emotional, w.opinion, w.causal].into_iter().fold(0.0, f64::max);
+        // affinity all 1.0 → multiplier = max(weights) = 1.0 for both
+        assert_eq!(max(&hinted), 1.0);
+        assert_eq!(max(&inferred), 1.0);
+        // relative profile kept
+        assert_eq!(hinted.procedural, 1.0);
+        assert_eq!(hinted.factual, 0.5);
+        assert!((inferred.factual - 0.5 / 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn degenerate_weights_become_neutral() {
+        let z = TypeWeights { factual: 0.0, episodic: 0.0, procedural: 0.0, relational: 0.0, emotional: 0.0, opinion: 0.0, causal: 0.0 };
+        assert_eq!(z.normalized().factual, 1.0);
     }
 }

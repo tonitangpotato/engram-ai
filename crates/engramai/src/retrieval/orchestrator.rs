@@ -419,6 +419,109 @@ fn reserved_graph_score(graph_score: f64, reserved: bool) -> f64 {
     graph_score * (1.0 - RESERVED_PRIVILEGE) + RESERVED_PRIVILEGE
 }
 
+/// ISS-230 — default vector-seed pool size (`ENGRAM_FACTUAL_VECTOR_SEED_N`).
+const FACTUAL_VECTOR_SEED_N_DEFAULT: usize = 50;
+
+/// ISS-230 — env default for the vector-seed toggle when the per-query
+/// override is `None`. `ENGRAM_FACTUAL_VECTOR_SEED=1` (or `true`) turns
+/// it on; anything else (incl. unset) keeps it off so the default path
+/// is byte-identical.
+fn factual_vector_seed_env_default() -> bool {
+    std::env::var("ENGRAM_FACTUAL_VECTOR_SEED")
+        .map(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+/// ISS-230 — vector-seed pool size from `ENGRAM_FACTUAL_VECTOR_SEED_N`,
+/// falling back to [`FACTUAL_VECTOR_SEED_N_DEFAULT`] when unset or
+/// unparseable. `0` disables the union (see
+/// [`augment_factual_with_vector_seeds`]).
+fn factual_vector_seed_n() -> usize {
+    std::env::var("ENGRAM_FACTUAL_VECTOR_SEED_N")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(FACTUAL_VECTOR_SEED_N_DEFAULT)
+}
+
+/// ISS-230 — union the bi-encoder vector top-N into a Factual plan's
+/// candidate pool.
+///
+/// The Factual plan seeds candidates purely by graph traversal, so a
+/// gold memory the bi-encoder recalls perfectly is unreachable if its
+/// entity is not graph-connected to the query anchor (ISS-225/ISS-202 at
+/// query level). This helper recalls the top-N memories by vector
+/// similarity (via the same `SeedRecaller` the Associative/Hybrid path
+/// uses) and appends any **new** memory ids to `result.memories` as
+/// graph-empty rows.
+///
+/// A vector-only candidate enters with:
+/// - `seen_via: empty` → `graph_score = 0` in `factual_to_scored` (the
+///   graph axis says nothing; its real signal is the `vector_score`
+///   computed there from the query embedding).
+/// - `edge_seeded: false`, `reserved: false` → no graph-axis privilege.
+///
+/// Dedup keeps graph-provenance on collision: if a memory is reached by
+/// BOTH the graph traversal and vector recall, the existing
+/// graph-seeded row is preserved untouched (its `seen_via` carries the
+/// anchors), and the vector duplicate is dropped. This means the union
+/// is strictly additive — it never weakens an existing candidate's
+/// graph signal.
+///
+/// Returns the number of new (vector-only) candidates appended, for
+/// diagnostics / contract tests.
+fn augment_factual_with_vector_seeds(
+    result: &mut crate::retrieval::plans::factual::FactualPlanResult,
+    seed_recaller: &dyn crate::retrieval::plans::associative::SeedRecaller,
+    query: &crate::retrieval::api::GraphQuery,
+    seed_n: usize,
+) -> usize {
+    use std::collections::BTreeSet;
+
+    if seed_n == 0 {
+        return 0;
+    }
+
+    let (hits, _status) = seed_recaller.recall(query, seed_n);
+    if hits.is_empty() {
+        return 0;
+    }
+
+    // Existing candidate ids — graph-provenance wins on collision.
+    let existing: std::collections::HashSet<MemoryId> = result
+        .memories
+        .iter()
+        .map(|m| m.memory_id.clone())
+        .collect();
+
+    let mut appended = 0usize;
+    for hit in hits {
+        if existing.contains(&hit.memory_id) {
+            continue; // keep the graph-seeded row, drop the vector dup
+        }
+        result
+            .memories
+            .push(crate::retrieval::plans::factual::FactualMemoryRow {
+                memory_id: hit.memory_id,
+                seen_via: BTreeSet::new(), // vector-only → graph_score = 0
+                edge_seeded: false,
+                reserved: false,
+            });
+        appended += 1;
+    }
+
+    // `factual_to_scored` expects `memories` sorted by `memory_id`
+    // ascending (the plan's own contract) so downstream ordering /
+    // tiebreaking stays deterministic after the union.
+    result
+        .memories
+        .sort_by(|a, b| a.memory_id.cmp(&b.memory_id));
+
+    appended
+}
+
 pub(crate) fn factual_to_scored(
     result: &crate::retrieval::plans::factual::FactualPlanResult,
     loader: &dyn RecordLoader,
@@ -886,6 +989,8 @@ pub(crate) fn hybrid_to_scored(
                 // (default) — SubScores stays all-default, byte-identical.
                 let sub_scores = SubScores {
                     ppr_score: ppr_mass.and_then(|m| m.get(id.as_str()).copied()),
+                    dimension_affinity: None,
+                    reliability_score: None,
                     ..SubScores::default()
                 };
                 Some(ScoredResult::Memory {
@@ -989,6 +1094,25 @@ impl crate::retrieval::plans::hybrid::HybridSubPlanExecutor for HybridDispatchEx
         &mut self,
         kind: crate::retrieval::plans::hybrid::SubPlanKind,
     ) -> crate::retrieval::plans::hybrid::SubPlanResult {
+        self.run_inner(kind, false)
+    }
+
+    fn run_rescue(
+        &mut self,
+        kind: crate::retrieval::plans::hybrid::SubPlanKind,
+    ) -> crate::retrieval::plans::hybrid::SubPlanResult {
+        // ISS-079: rescue context — Episodic uses a broad lookback when
+        // unwindowed instead of contributing an empty slot.
+        self.run_inner(kind, true)
+    }
+}
+
+impl HybridDispatchExecutor<'_> {
+    fn run_inner(
+        &mut self,
+        kind: crate::retrieval::plans::hybrid::SubPlanKind,
+        rescue: bool,
+    ) -> crate::retrieval::plans::hybrid::SubPlanResult {
         use crate::retrieval::plans::hybrid::{HybridItem, SubPlanKind, SubPlanResult};
 
         log::info!(
@@ -1015,12 +1139,8 @@ impl crate::retrieval::plans::hybrid::HybridSubPlanExecutor for HybridDispatchEx
                     requested_k: self.query.limit,
                     entity_filter: self.query.entity_filter.as_deref(),
                     temporal_reservation: self.query.temporal_reservation_override,
-                    query_time_range: crate::query_classifier::extract_time_range(
-                        &self.query.text,
-                    ),
-                    query_asks_for_date: crate::query_classifier::asks_for_date(
-                        &self.query.text,
-                    ),
+                    query_time_range: crate::query_classifier::extract_time_range(&self.query.text),
+                    query_asks_for_date: crate::query_classifier::asks_for_date(&self.query.text),
                 };
                 let plan = crate::retrieval::plans::factual::FactualPlan::new();
                 let resolver = self.collaborators.entity_resolver;
@@ -1043,11 +1163,8 @@ impl crate::retrieval::plans::hybrid::HybridSubPlanExecutor for HybridDispatchEx
                     || self.query.ppr_weight_override.map_or(false, |w| w > 0.0);
                 if ppr_active {
                     if let Ok(r) = &exec_result {
-                        *self.ppr_mass = compute_factual_ppr(
-                            r,
-                            self.graph,
-                            self.query.namespace.as_deref(),
-                        );
+                        *self.ppr_mass =
+                            compute_factual_ppr(r, self.graph, self.query.namespace.as_deref());
                     }
                 }
                 let result = exec_result.ok();
@@ -1071,6 +1188,7 @@ impl crate::retrieval::plans::hybrid::HybridSubPlanExecutor for HybridDispatchEx
                     query: self.query,
                     time_window: self.query.time_window.clone(),
                     budget: crate::retrieval::budget::BudgetController::with_defaults(),
+                    rescue_mode: rescue,
                 };
                 let result = plan.execute(inputs, self.now);
                 // ISS-063 diagnostic — see Factual arm above.
@@ -1313,14 +1431,41 @@ pub(crate) fn execute_plan(
                 crate::retrieval::api::RetrievalOutcome,
                 Option<&'static str>,
             ) = match plan.execute(&inputs, resolver, graph, &mut budget) {
-                Ok(result) => {
+                Ok(mut result) => {
+                    // ISS-230 — vector-seed augmentation (opt-in, gated
+                    // on the runtime override / env flag so the default
+                    // path is byte-identical). Union the bi-encoder
+                    // vector top-N into the factual candidate pool to
+                    // recover golds whose entity is not graph-connected
+                    // to the query anchor (ISS-225/ISS-202). Must run
+                    // BEFORE PPR + `factual_to_scored` so the new rows
+                    // are scored and (if PPR active) seen by the mass
+                    // computation.
+                    let vector_seed_on = query
+                        .factual_vector_seed_override
+                        .unwrap_or_else(factual_vector_seed_env_default);
+                    if vector_seed_on {
+                        let seed_n = factual_vector_seed_n();
+                        let added = augment_factual_with_vector_seeds(
+                            &mut result,
+                            collaborators.seed_recaller,
+                            &query,
+                            seed_n,
+                        );
+                        log::info!(
+                            target: "engramai::retrieval",
+                            "factual_vector_seed appended={} seed_n={} pool={}",
+                            added,
+                            seed_n,
+                            result.memories.len(),
+                        );
+                    }
                     // ISS-221 step 4 — PPR channel (opt-in, gated on the
                     // runtime override so the default path stays
                     // zero-cost; config-file `ppr_weight` reaches fusion
                     // via api.rs but does not trigger computation here —
                     // phase-1 limitation recorded in the issue).
-                    let ppr_by_id: Option<HashMap<String, f64>> = if query
-                        .ppr_ce_blend_override
+                    let ppr_by_id: Option<HashMap<String, f64>> = if query.ppr_ce_blend_override
                         == Some(true)
                         || query.ppr_weight_override.map_or(false, |w| w > 0.0)
                     {
@@ -1384,6 +1529,7 @@ pub(crate) fn execute_plan(
                 query: &query,
                 time_window: query.time_window.clone(),
                 budget,
+                rescue_mode: false,
             };
             let plan = crate::retrieval::plans::episodic::EpisodicPlan::new(
                 collaborators.episodic_store,
@@ -1597,7 +1743,8 @@ pub(crate) fn execute_plan(
             };
             let hybrid_plan = crate::retrieval::plans::hybrid::HybridPlan::new();
             let result = hybrid_plan.execute(inputs, &mut executor);
-            let scored = hybrid_to_scored(&result, &topics_by_uuid, loader, hybrid_ppr_mass.as_ref());
+            let scored =
+                hybrid_to_scored(&result, &topics_by_uuid, loader, hybrid_ppr_mass.as_ref());
             // ISS-083: when every Hybrid sub-plan returned empty, try a
             // Factual re-dispatch of the same query before surfacing
             // `EmptyResultSet`. Factual is the always-available best-
@@ -1712,9 +1859,13 @@ fn run_factual_fallback_for_hybrid(
     let scored = match plan.execute(&inputs, resolver, graph, &mut budget) {
         // ISS-221: the fallback recovery path skips PPR (phase 1 wires
         // the channel into the primary Factual arm only).
-        Ok(result) => {
-            factual_to_scored(&result, loader, &bm25_by_id, query_embedding.as_deref(), None)
-        }
+        Ok(result) => factual_to_scored(
+            &result,
+            loader,
+            &bm25_by_id,
+            query_embedding.as_deref(),
+            None,
+        ),
         Err(_) => Vec::new(),
     };
 
@@ -2346,17 +2497,221 @@ mod tests {
         // undated co-mentions that out-rank it on raw breadth.
         let reserved_weakest = reserved_graph_score(0.0, true); // 0.5
         let non_reserved_strongest = reserved_graph_score(1.0, false); // 1.0
-        // The strongest non-reserved (full breadth, 1.0) still beats a
-        // reserved with zero breadth — the privilege is a FLOOR, not a
-        // hard override. Guarantee: a reserved row with any breadth that
-        // a real OccurredOn seed carries (≥ one edge) clears the typical
-        // co-mention cluster.
+                                                                       // The strongest non-reserved (full breadth, 1.0) still beats a
+                                                                       // reserved with zero breadth — the privilege is a FLOOR, not a
+                                                                       // hard override. Guarantee: a reserved row with any breadth that
+                                                                       // a real OccurredOn seed carries (≥ one edge) clears the typical
+                                                                       // co-mention cluster.
         assert!(reserved_weakest >= 0.5);
         assert!(non_reserved_strongest <= 1.0);
         // Reserved ordering preserved within the band.
         let r_lo = reserved_graph_score(0.0, true);
         let r_hi = reserved_graph_score(0.4, true);
-        assert!(r_hi > r_lo, "breadth ordering preserved within reserved band");
+        assert!(
+            r_hi > r_lo,
+            "breadth ordering preserved within reserved band"
+        );
+    }
+
+    // ----- ISS-230: factual-plan vector-seed augmentation -----
+
+    /// Deterministic seed recaller stub for ISS-230 tests. Returns the
+    /// pre-configured hits regardless of query, mirroring the
+    /// `NullSeedRecaller` pattern but with non-empty output.
+    struct FakeSeedRecaller {
+        hits: Vec<crate::retrieval::plans::associative::SeedHit>,
+    }
+
+    impl crate::retrieval::plans::associative::SeedRecaller for FakeSeedRecaller {
+        fn recall(
+            &self,
+            _query: &crate::retrieval::api::GraphQuery,
+            _k_seed: usize,
+        ) -> (
+            Vec<crate::retrieval::plans::associative::SeedHit>,
+            crate::retrieval::plans::associative::SeedRecallStatus,
+        ) {
+            (
+                self.hits.clone(),
+                crate::retrieval::plans::associative::SeedRecallStatus::Ok,
+            )
+        }
+    }
+
+    fn seed_hit(id: &str, score: f64) -> crate::retrieval::plans::associative::SeedHit {
+        crate::retrieval::plans::associative::SeedHit {
+            memory_id: id.to_string(),
+            score,
+        }
+    }
+
+    /// Project a memory pool to comparable tuples (`FactualMemoryRow`
+    /// intentionally does not derive `PartialEq` — we don't widen its
+    /// API just for a test).
+    fn pool_snapshot(
+        result: &crate::retrieval::plans::factual::FactualPlanResult,
+    ) -> Vec<(String, std::collections::BTreeSet<uuid::Uuid>, bool, bool)> {
+        result
+            .memories
+            .iter()
+            .map(|m| {
+                (
+                    m.memory_id.clone(),
+                    m.seen_via.clone(),
+                    m.edge_seeded,
+                    m.reserved,
+                )
+            })
+            .collect()
+    }
+
+    /// AC-1: with the augmentation disabled (`seed_n == 0` path, the
+    /// guard inside the helper), the candidate pool is byte-identical —
+    /// the helper appends nothing and never touches `seen_via`. We test
+    /// the helper directly because the env/override gating that decides
+    /// whether to *call* it lives one layer up; the contract here is
+    /// "calling with seed_n=0 is a no-op".
+    #[test]
+    fn iss230_vector_seed_n_zero_is_byte_identical() {
+        let recaller = FakeSeedRecaller {
+            hits: vec![seed_hit("v1", 0.9), seed_hit("v2", 0.8)],
+        };
+        let mut result = fake_factual_result(2, &[("g1", 2), ("g2", 1)]);
+        let before = pool_snapshot(&result);
+        let query = crate::retrieval::api::GraphQuery::new("anything");
+
+        let added = augment_factual_with_vector_seeds(&mut result, &recaller, &query, 0);
+
+        assert_eq!(added, 0, "seed_n=0 appends nothing");
+        assert_eq!(
+            pool_snapshot(&result),
+            before,
+            "pool byte-identical when augmentation disabled"
+        );
+    }
+
+    /// AC-1 companion: an empty recall result is also a no-op even with a
+    /// positive `seed_n`.
+    #[test]
+    fn iss230_empty_recall_is_byte_identical() {
+        let recaller = FakeSeedRecaller { hits: Vec::new() };
+        let mut result = fake_factual_result(2, &[("g1", 2)]);
+        let before = pool_snapshot(&result);
+        let query = crate::retrieval::api::GraphQuery::new("anything");
+
+        let added = augment_factual_with_vector_seeds(&mut result, &recaller, &query, 50);
+
+        assert_eq!(added, 0);
+        assert_eq!(pool_snapshot(&result), before, "empty recall is a no-op");
+    }
+
+    /// AC-2: the vector-recalled gold (e.g. the q93 necklace memory) that
+    /// is ABSENT from the graph-seeded pool is appended as a graph-empty
+    /// row, and `factual_to_scored` gives it a NON-ZERO vector_score from
+    /// the query embedding while its graph_score stays 0 (empty
+    /// `seen_via`). This is the end-to-end contract: a graph-unreachable
+    /// gold now reaches the fused pool with real vector signal.
+    #[test]
+    fn iss230_vector_only_gold_enters_pool_with_nonzero_vector_score() {
+        let (_dir, mut storage) = open_storage();
+        // Graph-seeded candidate "g1" + the vector-only gold "necklace".
+        // Give the necklace an embedding aligned with the query vector so
+        // its cosine > 0; give g1 an orthogonal embedding.
+        seed_embedding(&mut storage, "g1", &[0.0, 1.0]);
+        seed_embedding(&mut storage, "necklace", &[1.0, 0.0]);
+        let loader = StorageLoader::new(&storage, MODEL);
+
+        // Factual plan returns ONLY g1 (necklace is graph-unreachable).
+        let mut result = fake_factual_result(1, &[("g1", 1)]);
+        let recaller = FakeSeedRecaller {
+            hits: vec![seed_hit("necklace", 0.95)],
+        };
+        let query = crate::retrieval::api::GraphQuery::new("grandma's gift to Caroline");
+
+        let added = augment_factual_with_vector_seeds(&mut result, &recaller, &query, 50);
+        assert_eq!(added, 1, "the graph-unreachable necklace gold is appended");
+
+        // The necklace row carries no graph provenance.
+        let necklace_row = result
+            .memories
+            .iter()
+            .find(|m| m.memory_id == "necklace")
+            .expect("necklace appended to pool");
+        assert!(
+            necklace_row.seen_via.is_empty(),
+            "vector-only candidate has empty seen_via → graph_score 0"
+        );
+        assert!(!necklace_row.edge_seeded && !necklace_row.reserved);
+
+        // Score the augmented pool with a query embedding aligned to the
+        // necklace. factual_to_scored should emit a non-zero vector_score
+        // for the necklace and graph_score 0.
+        let query_embedding = [1.0_f32, 0.0];
+        let bm25 = HashMap::new();
+        let scored = factual_to_scored(&result, &loader, &bm25, Some(&query_embedding), None);
+
+        let necklace_scored = scored
+            .iter()
+            .find_map(|s| match s {
+                crate::retrieval::api::ScoredResult::Memory {
+                    record, sub_scores, ..
+                } if record.id == "necklace" => Some(sub_scores),
+                _ => None,
+            })
+            .expect("necklace present in scored output");
+
+        let vs = necklace_scored
+            .vector_score
+            .expect("vector_score emitted when query embedding present");
+        assert!(
+            vs > 0.0,
+            "necklace gold scored with non-zero vector_score, got {vs}"
+        );
+        assert_eq!(
+            necklace_scored.graph_score,
+            Some(0.0),
+            "vector-only candidate has zero graph_score"
+        );
+    }
+
+    /// Dedup contract: a memory reached by BOTH graph traversal and
+    /// vector recall keeps its graph-seeded row (non-empty `seen_via`);
+    /// the vector duplicate is dropped, not appended.
+    #[test]
+    fn iss230_collision_keeps_graph_provenance() {
+        let recaller = FakeSeedRecaller {
+            hits: vec![seed_hit("g1", 0.99), seed_hit("v_new", 0.8)],
+        };
+        // g1 is graph-seeded via 2 anchors.
+        let mut result = fake_factual_result(2, &[("g1", 2)]);
+
+        let added = augment_factual_with_vector_seeds(
+            &mut result,
+            &recaller,
+            &crate::retrieval::api::GraphQuery::new("q"),
+            50,
+        );
+
+        assert_eq!(added, 1, "only v_new is new; g1 collides and is dropped");
+        let g1 = result
+            .memories
+            .iter()
+            .find(|m| m.memory_id == "g1")
+            .expect("g1 retained");
+        assert_eq!(
+            g1.seen_via.len(),
+            2,
+            "graph provenance preserved on collision (seen_via untouched)"
+        );
+        // pool sorted by memory_id ascending after the union.
+        let ids: Vec<&str> = result
+            .memories
+            .iter()
+            .map(|m| m.memory_id.as_str())
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted, "pool re-sorted by memory_id ascending");
     }
 
     #[test]

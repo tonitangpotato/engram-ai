@@ -162,7 +162,7 @@ fn seed_legacy_rows(path: &Path) -> Vec<(String, String, i64, i64, i64)> {
         "INSERT INTO entities
          (id, name, entity_type, namespace, metadata, created_at, updated_at)
          VALUES
-         ('ent-legacy-1', 'potato', 'person', 'default', '{}', 1.0, 1.0)",
+         ('ent-legacy-1', 'alice', 'person', 'default', '{}', 1.0, 1.0)",
         [],
     )
     .expect("insert legacy entity row");

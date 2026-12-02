@@ -404,7 +404,7 @@ mod embedding_tests {
         let drives = vec![
             crate::bus::mod_io::Drive {
                 name: "财务自由".to_string(),
-                description: "帮potato实现财务自由，找到市场机会，交易获利".to_string(),
+                description: "帮用户实现财务自由，找到市场机会，交易获利".to_string(),
                 keywords: vec!["财务自由".into(), "市场机会".into(), "交易获利".into()],
             },
             crate::bus::mod_io::Drive {

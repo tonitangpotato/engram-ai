@@ -37,6 +37,22 @@ pub struct KnowledgeCompileConfig {
     /// kept; the run is marked `failed` with `error_detail =
     /// "timeout, N clusters completed"`. Default: `1h`.
     pub compile_max_duration: Duration,
+
+    /// ISS-078 — cluster-collapse guard. A cluster covering more than this
+    /// fraction of the run's candidate memories is NOT compiled into a
+    /// topic (it is the corpus restated, not a theme — on homogeneous
+    /// corpora the clusterer can collapse everything into one super-cluster
+    /// that then matches every Abstract query and crowds out other
+    /// candidates; ISS-106/RUN-0026 regressed J 0.559→0.342 this way).
+    /// `1.0` disables the guard. Default: `0.5`.
+    pub max_cluster_coverage: f32,
+
+    /// ISS-078 — minimum run size before the cluster-collapse guard applies.
+    /// A run with fewer than this many candidate memories never has a cluster
+    /// rejected as "oversized", because on small namespaces a single topic
+    /// legitimately covers most memories (that is not the homogeneous-corpus
+    /// collapse the guard targets). Default: `20`.
+    pub cluster_guard_min_run: usize,
 }
 
 impl Default for KnowledgeCompileConfig {
@@ -47,6 +63,8 @@ impl Default for KnowledgeCompileConfig {
             compile_max_candidates_per_run: 5000,
             topic_supersede_threshold: 0.5,
             compile_max_duration: Duration::from_secs(60 * 60),
+            max_cluster_coverage: 0.5,
+            cluster_guard_min_run: 20,
         }
     }
 }
@@ -62,6 +80,8 @@ impl KnowledgeCompileConfig {
             compile_max_candidates_per_run: 100,
             topic_supersede_threshold: 0.5,
             compile_max_duration: Duration::from_secs(30),
+            max_cluster_coverage: 0.5,
+            cluster_guard_min_run: 20,
         }
     }
 }
@@ -80,5 +100,7 @@ mod tests {
         assert_eq!(c.compile_max_candidates_per_run, 5000);
         assert_eq!(c.topic_supersede_threshold, 0.5);
         assert_eq!(c.compile_max_duration, Duration::from_secs(3600));
+        assert_eq!(c.max_cluster_coverage, 0.5);
+        assert_eq!(c.cluster_guard_min_run, 20);
     }
 }

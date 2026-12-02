@@ -707,9 +707,8 @@ impl FactualPlan {
                                     date.and_hms_opt(0, 0, 0).unwrap(),
                                     Utc,
                                 );
-                                let score = crate::query_classifier::interval_overlap_score(
-                                    dt, dt, range,
-                                );
+                                let score =
+                                    crate::query_classifier::interval_overlap_score(dt, dt, range);
                                 (score > 0.0).then_some((score, mid))
                             })
                             .collect();
@@ -737,7 +736,10 @@ impl FactualPlan {
                     };
 
                     for mid in admitted {
-                        memories.entry(mid.clone()).or_default().insert(anchor.entity_id);
+                        memories
+                            .entry(mid.clone())
+                            .or_default()
+                            .insert(anchor.entity_id);
                         reserved_ids.insert(mid);
                         reserved_count += 1;
                     }
@@ -1938,7 +1940,10 @@ mod tests {
         // The off-range episode scores 0 overlap and must NOT be admitted by
         // the reservation (it is also crowded out of the recency scan).
         assert!(
-            !result.memories.iter().any(|r| r.memory_id == "off_range_dated"),
+            !result
+                .memories
+                .iter()
+                .any(|r| r.memory_id == "off_range_dated"),
             "out-of-range dated episode is not reserved (zero overlap)"
         );
     }

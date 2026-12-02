@@ -124,6 +124,20 @@ impl<'a> AffectiveSeedRecaller for HybridAffectiveSeedRecaller<'a> {
 
         let now_secs = Utc::now().timestamp() as f64;
 
+        // ISS-243 fix#2: batch-load affect fingerprints for all hits in one
+        // query (design PART E.2), replacing the per-hit `None`. Rebuilt
+        // from the ISS-243 valence/arousal columns (or the full BLOB when
+        // present); missing → the plan keeps scoring affect_similarity 0.0.
+        let hit_ids: Vec<String> = results
+            .iter()
+            .take(top_k)
+            .map(|r| r.id.clone())
+            .collect();
+        let fingerprints = self
+            .storage
+            .affect_fingerprint_for(&hit_ids)
+            .unwrap_or_default();
+
         let hits: Vec<AffectiveSeedHit> = results
             .into_iter()
             .take(top_k)
@@ -146,13 +160,13 @@ impl<'a> AffectiveSeedRecaller for HybridAffectiveSeedRecaller<'a> {
                 };
 
                 AffectiveSeedHit {
-                    memory_id: r.id,
+                    memory_id: r.id.clone(),
                     text_score: r.score,
                     recency_score,
-                    // v0.3 storage does not yet persist per-memory
-                    // affect fingerprints — see module docs. The plan
-                    // handles `None` as `affect_similarity = 0`.
-                    affect_snapshot: None,
+                    // ISS-243 fix#2: per-memory affect fingerprint rebuilt
+                    // from valence/arousal columns; `None` when the memory
+                    // carries no affect signal (plan scores it 0.0).
+                    affect_snapshot: fingerprints.get(&r.id).copied(),
                 }
             })
             .collect();

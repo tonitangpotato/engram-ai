@@ -255,6 +255,14 @@ pub struct SubPlanResult {
 /// the orchestrator and treats every result as authoritative here.
 pub trait HybridSubPlanExecutor {
     fn run(&mut self, kind: SubPlanKind) -> SubPlanResult;
+
+    /// ISS-079 — run a sub-plan in RESCUE context (the ISS-083 empty-result
+    /// fallback pass). Default: identical to [`run`]. The orchestrator's
+    /// real executor overrides this for `Episodic` so an unwindowed rescue
+    /// run does a broad lookback instead of contributing an empty slot.
+    fn run_rescue(&mut self, kind: SubPlanKind) -> SubPlanResult {
+        self.run(kind)
+    }
 }
 
 /// Test-only executor: returns pre-canned results per kind.
@@ -447,7 +455,9 @@ impl HybridPlan {
                 if executed.contains(&kind) {
                     continue;
                 }
-                let res = executor.run(kind);
+                // ISS-079: rescue-context run — Episodic does a broad
+                // lookback instead of contributing an empty slot.
+                let res = executor.run_rescue(kind);
                 let has_items = !res.items.is_empty();
                 executed.push(kind);
                 sub_results.push(res);
@@ -822,5 +832,85 @@ mod tests {
         assert!(res.executed.contains(&SubPlanKind::Factual));
         assert!(res.executed.contains(&SubPlanKind::Affective));
         assert!(res.items.is_empty());
+    }
+
+    // ---- ISS-079 rescue-context routing ----
+
+    #[test]
+    fn rescue_pass_uses_run_rescue_and_contributes() {
+        // Strong temporal+abstract → Episodic+Abstract selected (empty via
+        // run). The fallback pass runs the REMAINING kinds via run_rescue;
+        // Factual yields data there. Proves the rescue path calls
+        // run_rescue (not run) and its result surfaces. (Episodic's own
+        // broad-lookback rescue behavior is covered by the episodic.rs
+        // unit tests — here we only prove Hybrid routes the rescue through
+        // run_rescue.)
+        struct RescueContributor {
+            rescued: Vec<SubPlanKind>,
+        }
+        impl HybridSubPlanExecutor for RescueContributor {
+            fn run(&mut self, kind: SubPlanKind) -> SubPlanResult {
+                SubPlanResult { kind, items: vec![] } // primary: all empty
+            }
+            fn run_rescue(&mut self, kind: SubPlanKind) -> SubPlanResult {
+                self.rescued.push(kind);
+                let items = if kind == SubPlanKind::Factual {
+                    vec![mem("rescued_factual")]
+                } else {
+                    vec![]
+                };
+                SubPlanResult { kind, items }
+            }
+        }
+        let mut exec = RescueContributor { rescued: vec![] };
+        let signals = mk_signals(0.1, 0.9, 0.85, 0.1);
+        let res = HybridPlan::new().execute(
+            HybridPlanInputs {
+                signals: &signals,
+                tau_high: 0.7,
+                top_k: 10,
+            },
+            &mut exec,
+        );
+        assert!(!exec.rescued.is_empty(), "rescue path must call run_rescue");
+        assert!(exec.rescued.contains(&SubPlanKind::Factual));
+        let ids: Vec<_> = res.items.iter().map(|r| r.item.clone()).collect();
+        assert!(ids.contains(&mem("rescued_factual")), "rescue contribution missing, got {ids:?}");
+    }
+
+    #[test]
+    fn primary_nonempty_never_reaches_rescue() {
+        // Boundary lock: when a selected sub-plan has data, the rescue pass
+        // (run_rescue) is never reached. RescueTrackingExecutor yields data
+        // in the PRIMARY pass for Episodic here, so rescue must stay unused.
+        struct PrimaryHasData {
+            rescued: Vec<SubPlanKind>,
+        }
+        impl HybridSubPlanExecutor for PrimaryHasData {
+            fn run(&mut self, kind: SubPlanKind) -> SubPlanResult {
+                let items = if kind == SubPlanKind::Episodic {
+                    vec![mem("primary")]
+                } else {
+                    vec![]
+                };
+                SubPlanResult { kind, items }
+            }
+            fn run_rescue(&mut self, kind: SubPlanKind) -> SubPlanResult {
+                self.rescued.push(kind);
+                self.run(kind)
+            }
+        }
+        let mut exec = PrimaryHasData { rescued: vec![] };
+        let signals = mk_signals(0.1, 0.9, 0.85, 0.1);
+        let res = HybridPlan::new().execute(
+            HybridPlanInputs {
+                signals: &signals,
+                tau_high: 0.7,
+                top_k: 10,
+            },
+            &mut exec,
+        );
+        assert!(!res.items.is_empty(), "primary had data");
+        assert!(exec.rescued.is_empty(), "rescue must not run when primary has data");
     }
 }

@@ -240,6 +240,65 @@ pub struct MemoryConfig {
     /// Cosine similarity threshold for considering memories as duplicates (default: 0.95)
     #[serde(default = "default_dedup_threshold")]
     pub dedup_threshold: f64,
+    /// ISS-239: temporal guard for write-time dedup. When set to `Some(h)`,
+    /// two memories whose `occurred_at` event times differ by MORE than `h`
+    /// hours are NEVER merged, regardless of textual/embedding similarity —
+    /// they are distinct occurrences of a similar event (bought another
+    /// Prius, visited France again), not re-statements of one fact.
+    /// Re-statements within the window (or rows lacking `occurred_at`)
+    /// dedup as before. `None` disables the guard (legacy behavior).
+    ///
+    /// Default `None` until the bench A/B (ISS-239 AC-3) picks the value;
+    /// the principled setting is `Some(48)`.
+    #[serde(default)]
+    pub dedup_temporal_guard_hours: Option<i64>,
+
+    /// ISS-238: enumeration-member guard for write-time dedup. When `true`,
+    /// two memories carrying the SAME `enumeration_group` provenance tag are
+    /// NEVER merged — they are distinct members of one enumeration ("played
+    /// Overwatch" / "played Apex Legends" split from a single turn), whose
+    /// per-item memories are >0.95 embedding-similar and would otherwise
+    /// collapse, dropping a member and re-introducing the ISS-235 undercount
+    /// at the storage layer. The extractor tags such split facts with a
+    /// shared group id (see `store_raw` Path A). Memories without the tag,
+    /// or with different group ids, dedup as before. Default `false`
+    /// (legacy behavior; opt-in until bench-validated).
+    #[serde(default)]
+    pub dedup_enumeration_guard: bool,
+
+    /// Event-identity dedup gate (root fix for ISS-238/ISS-239 — design at
+    /// `.gid/issues/ISS-238/event-identity-design.md`). When `true`, every
+    /// proposed merge (write-time dedup AND consolidation reconcile) is
+    /// gated by [`crate::event_identity::merge_compatible`]: similarity
+    /// PROPOSES, the event signature (proper-noun tokens / event day /
+    /// recurrence mark) VETOES on positive evidence of distinct instances.
+    /// SUPERSEDES both `dedup_temporal_guard_hours` and
+    /// `dedup_enumeration_guard` — when this is on, those two shims are
+    /// bypassed (one criterion, not three). Default `false` until the
+    /// bench A/B validates it; the shims keep protecting production.
+    #[serde(default)]
+    pub dedup_event_identity: bool,
+
+    // === Separation decider (ISS-245) ===
+    /// Enable the vmPFC-style integrate-vs-separate decider. When on,
+    /// similar-but-distinct memory pairs that are dated more than
+    /// [`Self::separation_theta_days`] apart (positive time evidence
+    /// required) are actively SEPARATED: the Hebbian co-activation weld is
+    /// vetoed at write time so recurring/sibling instances don't fuse into
+    /// one super-cluster. Reuses the ISS-238 event-identity evidence via
+    /// [`crate::event_identity::classify_pair`] — one decision function
+    /// drives both merge-veto and separate-trigger. Default `false`:
+    /// off-path is byte-identical (same discipline as `dedup_event_identity`
+    /// / `mmr_lambda=1.0`).
+    #[serde(default)]
+    pub separation_enabled: bool,
+    /// Integration-window boundary in days for the separation decider.
+    /// Distinct-instance pairs dated STRICTLY more than this apart are
+    /// separation candidates; within it they stay associated. Derived by
+    /// sweep (ISS-245 design §5), not a hardcoded neuroscience constant.
+    /// Only consulted when [`Self::separation_enabled`] is true.
+    #[serde(default = "default_separation_theta_days")]
+    pub separation_theta_days: i64,
 
     // === Auto-extraction importance cap ===
     /// Maximum importance for auto-extracted memories (default: 0.7).
@@ -273,9 +332,37 @@ pub struct MemoryConfig {
     #[serde(default = "default_somatic_weight")]
     pub somatic_weight: f64,
 
+    /// Weight for the reliability channel in hybrid recall (0.0-1.0).
+    ///
+    /// Reliability = `content_reliability(record)`: a deterministic per-memory
+    /// trustworthiness score (memory-type base × contradicted/pinned
+    /// adjustments × importance). Weighting it up ranks high-trust memories
+    /// (factual, pinned, un-contradicted) above low-trust ones (unverified
+    /// opinion, contradicted claims) for the SAME relevance — reducing the
+    /// chance the agent grounds an answer in a shaky memory.
+    ///
+    /// Default `0.0` = byte-identical to the legacy 7-channel fusion (this is
+    /// the 8th channel; it only enters `combined_score` and the normalization
+    /// sum when non-zero). Live agents opt in by setting a small weight
+    /// (~0.15–0.25) at construction — see the cognitive-activation
+    /// A.2.5 result (+50pp on precision-sensitive recall).
+    #[serde(default = "default_reliability_weight")]
+    pub reliability_weight: f64,
+
     /// Enable query-type adaptive weight adjustment (default: true)
     #[serde(default = "default_adaptive_weights")]
     pub adaptive_weights: bool,
+
+    /// Multiply each candidate's score by the query intent's type affinity
+    /// (e.g. a "how to" query gives procedural memories up to ×2.5).
+    /// Default `true` keeps existing behaviour (and LoCoMo numbers) unchanged.
+    /// Live agents whose memories don't follow the intent→type pattern can
+    /// opt out: on a 300-query eval over the rustclaw DB (2026-12-01) the
+    /// multiplier sent cosine-rank-1 answers to rank 2000+ whenever the
+    /// regex intent misfired, and disabling it lifted Chinese-paraphrase
+    /// hit@5 49→70/120 with known-item unchanged.
+    #[serde(default = "default_type_affinity_enabled")]
+    pub type_affinity_enabled: bool,
 
     /// Write-time association discovery configuration
     #[serde(default)]
@@ -359,9 +446,16 @@ fn default_auto_extract_importance_cap() -> f64 {
 fn default_recall_dedup_enabled() -> bool {
     true
 }
-
 fn default_recall_dedup_threshold() -> f64 {
     0.85
+}
+
+/// ISS-245 — default integration-window boundary for the separation
+/// decider. 7 days is the initial value pending the θ-sweep (design §5);
+/// only consulted when `separation_enabled` is true, so this constant has
+/// no effect on the default byte-identical path.
+fn default_separation_theta_days() -> i64 {
+    7
 }
 
 fn default_temporal_weight() -> f64 {
@@ -376,7 +470,17 @@ fn default_somatic_weight() -> f64 {
     0.08
 }
 
+/// ISS-185 cognitive activation — reliability channel weight. Default `0.0`
+/// keeps the legacy 7-channel fusion byte-identical; live agents opt in.
+fn default_reliability_weight() -> f64 {
+    0.0
+}
+
 fn default_adaptive_weights() -> bool {
+    true
+}
+
+fn default_type_affinity_enabled() -> bool {
     true
 }
 
@@ -426,13 +530,20 @@ impl Default for MemoryConfig {
             entity_weight: default_entity_weight(),
             dedup_enabled: default_dedup_enabled(),
             dedup_threshold: default_dedup_threshold(),
+            dedup_temporal_guard_hours: None,
+            dedup_enumeration_guard: false,
+            dedup_event_identity: false,
+            separation_enabled: false,
+            separation_theta_days: default_separation_theta_days(),
             recall_dedup_enabled: default_recall_dedup_enabled(),
             recall_dedup_threshold: default_recall_dedup_threshold(),
             auto_extract_importance_cap: default_auto_extract_importance_cap(),
             temporal_weight: default_temporal_weight(),
             hebbian_recall_weight: default_hebbian_recall_weight(),
             somatic_weight: default_somatic_weight(),
+            reliability_weight: default_reliability_weight(),
             adaptive_weights: default_adaptive_weights(),
+            type_affinity_enabled: default_type_affinity_enabled(),
             association: AssociationConfig::default(),
             triple: TripleConfig::default(),
             promotion: PromotionConfig::default(),

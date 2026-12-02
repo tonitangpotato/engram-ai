@@ -57,7 +57,7 @@ fn default_db() -> String {
     })
 }
 
-/// Mirror of engram-bench `derived_temporal_value`: reads
+/// Mirror of <project> `derived_temporal_value`: reads
 /// /engram/dimensions/temporal/value from the record metadata, so the
 /// probe reports the SAME surfaced line the bench generator would build.
 fn derived_temporal_value(meta: &Option<serde_json::Value>) -> Option<String> {
@@ -133,13 +133,10 @@ fn main() {
 
     for (i, r) in resp.results.iter().enumerate() {
         match r {
-            ScoredResult::Memory {
-                record, score, ..
-            } => {
+            ScoredResult::Memory { record, score, .. } => {
                 let id = record.id.to_string();
                 let short = &id[..id.len().min(12)];
-                let content: String =
-                    record.content.chars().take(52).collect();
+                let content: String = record.content.chars().take(52).collect();
                 let when = derived_temporal_value(&record.metadata);
                 let line = match &when {
                     Some(w) => format!("[{w}] {content}"),
